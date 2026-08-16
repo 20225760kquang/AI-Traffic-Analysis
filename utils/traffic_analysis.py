@@ -73,7 +73,19 @@ class TrafficAnalysisService:
         # The recogniser is injected rather than called directly, so it can be
         # replaced (a different PaddleOCR variant, a plate-specific model, a
         # YOLO character detector) without touching the pipeline below.
-        self.recognizer = PaddlePlateRecognizer(self.ocr)
+        # Crops are expanded before recognition; the recogniser needs the same
+        # ratio to tell plate text from whatever the margin dragged in.
+        self.plate_expand_ratio: float = float(getattr(self.opts, "plate_expand_ratio", 0.15))
+        self.recognizer = PaddlePlateRecognizer(
+            self.ocr, crop_expand_ratio=self.plate_expand_ratio
+        )
+        # Anything that does not parse as a Vietnamese plate is not drawn.
+        # Stencilled numbers, adverts and signage do get detected as plates, and
+        # labelling them with a trailing "?" just puts noise in front of an
+        # operator who needs to glance at the screen and move on. The reads are
+        # still reported through the API, where they are useful for diagnosing
+        # what the pipeline is missing.
+        self.draw_invalid_plates: bool = bool(getattr(self.opts, "draw_invalid_plates", False))
 
         # Plates are detected on the full frame instead of inside each vehicle
         # crop. Measured on data/assets, the crop-based path found 7 plates
@@ -244,10 +256,13 @@ class TrafficAnalysisService:
         red plate from a state-blue one from an ordinary white one at a glance,
         without reading the characters.
 
-        A read that does not parse as a Vietnamese plate is still drawn, marked
-        with a trailing ``?``. Hiding uncertain reads would leave the operator
-        with a blank box and no way to judge for themselves.
+        Reads that do not parse as a Vietnamese plate are skipped entirely -
+        no box, no label - unless ``draw_invalid_plates`` is set. They are
+        still returned by the API for diagnosis.
         """
+        if not valid and not self.draw_invalid_plates:
+            return
+
         box_bgr = PLATE_COLOR_BGR.get(color_name, PLATE_COLOR_BGR["unknown"])
         x1, y1, x2, y2 = (int(v) for v in pbox)
         cv2.rectangle(canvas, (x1, y1), (x2, y2), box_bgr, 2)
@@ -419,7 +434,7 @@ class TrafficAnalysisService:
                     claimed.add(owner.track_id)
 
                 try:
-                    plate_crop = crop_expanded_plate(pbox, frame, 0.15)
+                    plate_crop = crop_expanded_plate(pbox, frame, self.plate_expand_ratio)
                 except Exception:
                     continue
                 if plate_crop is None or plate_crop.size == 0:

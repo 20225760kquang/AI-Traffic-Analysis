@@ -257,7 +257,14 @@ def format_plate(text: str, raw_hint: Optional[str] = None) -> str:
     m = fmt.pattern.match(canon)
     groups = m.groups()
     if fmt_name == "quan_doi":
-        return f"{groups[0]}-{groups[1]}"
+        letters, digits = groups
+        # Military plates are written with the digits in pairs: KA-66-88, not
+        # KA-6688.
+        if len(digits) == 4:
+            return f"{letters}-{digits[:2]}-{digits[2:]}"
+        if len(digits) == 6:
+            return f"{letters}-{digits[:2]}-{digits[2:4]}-{digits[4:]}"
+        return f"{letters}-{digits}"
     province, seri, serial = groups
     if len(serial) == 5:
         return f"{province}{seri}-{serial[:3]}.{serial[3:]}"
@@ -319,17 +326,30 @@ def classify_plate_color(plate_bgr: np.ndarray) -> Tuple[str, float]:
 
     # Red wraps around the hue circle - both ends must be counted, which the
     # unused COLOR_HSV table in utils.py got wrong.
+    #
+    # Yellow needs a much higher saturation bar than the other colours. A white
+    # plate that is old, dusty or stained reads as a washed-out yellow: measured
+    # on data/assets, a filthy white plate had median background S=84 against
+    # S=12-14 for clean ones, which was enough to trip a threshold of 90. A
+    # genuine commercial yellow plate is vivid, so the bar sits well above the
+    # dirty-white range. Calling a private vehicle commercial is a real error,
+    # not a cosmetic one, so the tie is deliberately broken towards white.
     masks = {
         "red": (((H <= 10) | (H >= 170)) & (S >= 90) & (V >= 60)),
         "blue": ((H >= 95) & (H <= 135) & (S >= 90) & (V >= 50)),
-        "yellow": ((H >= 15) & (H <= 38) & (S >= 90) & (V >= 110)),
-        "white": ((S <= 55) & (V >= 140)),
+        "yellow": ((H >= 15) & (H <= 40) & (S >= 130) & (V >= 110)),
+        # Tolerate a tint: a dirty plate is still a white plate.
+        "white": ((S <= 110) & (V >= 120)),
     }
     shares = {name: float(m.sum()) / total for name, m in masks.items()}
 
     best = max(shares, key=shares.get)
     if shares[best] < 0.18:
         return "unknown", shares[best]
+    # Yellow must beat white clearly, not merely edge it out - the two overlap
+    # exactly in the stained-plate case.
+    if best == "yellow" and shares["white"] > shares["yellow"] * 0.6:
+        return "white", shares["white"]
     return best, shares[best]
 
 
@@ -383,10 +403,39 @@ class PlateRecognizer(Protocol):
 
 
 class PaddlePlateRecognizer:
-    """Default recogniser: PaddleOCR's text recognition pipeline."""
+    """Default recogniser: PaddleOCR's text recognition pipeline.
 
-    def __init__(self, ocr):
+    Two things happen here beyond calling the engine, both relying on the line
+    polygons PaddleOCR returns:
+
+    * text found outside the plate is dropped. Crops are expanded slightly so
+      the detector's box cannot clip a character, and that margin drags in
+      whatever sits next to the plate. On data/assets it turned
+      ``36-B7 928.47`` into ``36-B7928.474.T`` by appending a fragment stamped
+      below the plate, at y=0.94 of the expanded crop and with a recognition
+      score of 0.51 against 0.99 for the real lines.
+
+    * lines are joined top-to-bottom, left-to-right rather than in whatever
+      order the detector produced. Motorbike plates carry the province and
+      seri above the serial, so the order decides whether the plate is read
+      correctly or scrambled.
+    """
+
+    def __init__(self, ocr, crop_expand_ratio: float = 0.15, margin_tolerance: float = 0.04):
         self._ocr = ocr
+        # Fraction of the expanded crop occupied by the plate itself.
+        span = 1.0 + 2.0 * crop_expand_ratio
+        self._inner_lo = crop_expand_ratio / span - margin_tolerance
+        self._inner_hi = (1.0 + crop_expand_ratio) / span + margin_tolerance
+
+    def _inside_plate(self, poly, width: int, height: int) -> bool:
+        pts = np.asarray(poly, dtype=float).reshape(-1, 2)
+        if pts.size == 0:
+            return True
+        cx = float(pts[:, 0].mean()) / max(1, width)
+        cy = float(pts[:, 1].mean()) / max(1, height)
+        return (self._inner_lo <= cy <= self._inner_hi
+                and self._inner_lo <= cx <= self._inner_hi)
 
     def __call__(self, plate_bgr: np.ndarray) -> Tuple[str, float]:
         if plate_bgr is None or plate_bgr.size == 0:
@@ -398,10 +447,48 @@ class PaddlePlateRecognizer:
         if not results:
             return "", 0.0
 
-        texts = results[0].get("rec_texts", []) or []
-        scores = results[0].get("rec_scores", []) or []
-        raw = " ".join(texts)
-        conf = float(sum(scores) / len(scores)) if scores else 0.0
+        res = results[0]
+        texts = res.get("rec_texts", []) or []
+        scores = res.get("rec_scores", []) or []
+        polys = res.get("rec_polys")
+        if polys is None:
+            polys = res.get("dt_polys")
+
+        height, width = plate_bgr.shape[:2]
+        lines = []
+        for idx, text in enumerate(texts):
+            if not text:
+                continue
+            score = float(scores[idx]) if idx < len(scores) else 0.0
+            if polys is not None and idx < len(polys):
+                if not self._inside_plate(polys[idx], width, height):
+                    continue
+                pts = np.asarray(polys[idx], dtype=float).reshape(-1, 2)
+                cy, cx = float(pts[:, 1].mean()), float(pts[:, 0].mean())
+            else:
+                cy, cx = float(idx), 0.0
+            lines.append((cy, cx, text, score))
+
+        if not lines:
+            return "", 0.0
+
+        # Group into rows before ordering: two fragments on the same line of a
+        # plate can differ slightly in centre height, and sorting on y alone
+        # would interleave them with the row below.
+        lines.sort(key=lambda item: item[0])
+        row_height = max(1.0, height * 0.25)
+        ordered, row = [], [lines[0]]
+        for item in lines[1:]:
+            if item[0] - row[0][0] <= row_height:
+                row.append(item)
+            else:
+                ordered.extend(sorted(row, key=lambda r: r[1]))
+                row = [item]
+        ordered.extend(sorted(row, key=lambda r: r[1]))
+
+        raw = " ".join(item[2] for item in ordered)
+        kept_scores = [item[3] for item in ordered]
+        conf = float(sum(kept_scores) / len(kept_scores)) if kept_scores else 0.0
         return raw, conf
 
 

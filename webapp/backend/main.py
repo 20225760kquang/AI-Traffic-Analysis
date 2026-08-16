@@ -119,7 +119,13 @@ class ParkingPlatePipeline:
             pass
         self.ocr = PaddleOCR(**ocr_kwargs)
 
-        self.recognizer = PaddlePlateRecognizer(self.ocr)
+        # Must match the ratio used when the crop is taken below: the recogniser
+        # uses it to work out which part of the crop is the plate and which is
+        # margin that may have pulled in neighbouring text.
+        self.crop_expand_ratio = 0.25
+        self.recognizer = PaddlePlateRecognizer(
+            self.ocr, crop_expand_ratio=self.crop_expand_ratio
+        )
 
     def _read_text(self, plate_image: np.ndarray) -> tuple[str, float, bool]:
         """Delegate to the shared post-processing module.
@@ -149,7 +155,7 @@ class ParkingPlatePipeline:
             x2 = max(0, min(x2, width - 1))
             y1 = max(0, min(y1, height - 1))
             y2 = max(0, min(y2, height - 1))
-            plate_crop = crop_expanded_plate((x1, y1, x2, y2), image, expand_ratio=0.25)
+            plate_crop = crop_expanded_plate((x1, y1, x2, y2), image, expand_ratio=self.crop_expand_ratio)
             text, text_conf, legit = self._read_text(plate_crop)
             if text_conf < ocr_conf:
                 text = ""
