@@ -8,6 +8,14 @@ services:
     volumes:
       - ./weights:/app/weights
       - ./data:/app/data
+      # Mount the source both services share. Previously only ./webapp was
+      # mounted, so webapp code came from the host while utils/ came from the
+      # image: editing a shared module gave the webapp a newer caller against an
+      # older library, and it failed at import. Either mount all the source or
+      # none of it; this mounts it, so an edit applies without a rebuild.
+      - ./utils:/app/utils
+      - ./tracking:/app/tracking
+      - ./main.py:/app/main.py
     environment:
       - ALPR_DEVICE=auto
       - HOST=0.0.0.0
@@ -48,8 +56,21 @@ services:
       - ./weights:/app/weights
       - ./data:/app/data
       - ./webapp:/app/webapp
+      # Must stay in step with the mounts on analysis-service: webapp imports
+      # utils.plate_postprocess, so mounting one without the other mixes two
+      # versions of the code and the import fails.
+      - ./utils:/app/utils
+      - ./tracking:/app/tracking
     environment:
       - ALPR_DEVICE=auto
+      - VEHICLE_CONF=0.3
+      - PLATE_CONF=0.25
+      - OCR_THRESHOLD=0.8
+      - PLATE_IMGSZ=1280
+      - MIN_PLATE_PX=16
+      - MAX_OCR_PER_FRAME=8
+      - TRACK_MAX_AGE=60
+      - VEHICLE_LABEL_LANG=en
     command: uvicorn webapp.backend.main:app --host 0.0.0.0 --port 7863
     restart: unless-stopped
     depends_on:
