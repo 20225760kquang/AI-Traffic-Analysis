@@ -57,12 +57,19 @@ class Vehicle:
     bbox_xyxy: Optional[np.ndarray] = None  # Vehicle bounding box [x1, y1, x2, y2]
     vehicle_image: Optional[np.ndarray] = None  # Cropped vehicle image
     plate_image: Optional[np.ndarray] = None  # Cropped license plate image
-    plate_number: str = "nan"  # Recognized plate text
+    # Empty rather than the string "nan": callers test truthiness, and "nan" is
+    # truthy, which used to leak the literal text "nan" out through the API.
+    plate_number: str = ""  # Recognized plate text, display form
+    plate_canonical: str = ""  # Separator-free form, for matching/whitelists
+    plate_valid: bool = False  # Passes Vietnamese plate grammar
+    plate_color: str = "unknown"  # white | yellow | blue | red | unknown
+    plate_score: float = 0.0  # Combined trust score behind the current read
     ocr_conf: float = 0.0  # Confidence of OCR result
     license_plate_bbox: Optional[np.ndarray] = None  # Plate bbox in image coords
     vehicle_detection_score: float = 0.0
     license_plate_score: float = 0.0
     tracking_feature_vector: Optional[np.ndarray] = None
+    last_seen_frame: int = 0  # Frame index this track was last matched on
     save: bool = False  # Whether vehicle/plate images have been saved
     saved_plate: bool = False
     is_recognized: bool = False
@@ -112,11 +119,13 @@ def check_image_size(image, w_thres, h_thres):
         w_thres = 64
     if h_thres is None:
         h_thres = 64
-    width, height, _ = image.shape
-    if (width >= w_thres) and (height >= h_thres):
-        return True
-    else:
+    if image is None or image.size == 0:
         return False
+    # cv2 images are (height, width, channels); the old order silently swapped
+    # the two thresholds, which only went unnoticed because every caller passed
+    # the same value for both.
+    height, width = image.shape[:2]
+    return (width >= w_thres) and (height >= h_thres)
 
 
 def draw_text(img, text,
@@ -129,13 +138,16 @@ def draw_text(img, text,
     """
     Minor modification of cv2.putText to add background color
     """
-    x, y = pos
+    x, y = int(pos[0]), int(pos[1])
     text_size, _ = cv2.getTextSize(text, font, font_scale, font_thickness)
     text_w, text_h = text_size
-    bg_h = int(text_h * 1.05)  # expand the background height a bit
-    cv2.rectangle(img, pos, (x + text_w, y + bg_h), text_color_bg, -1)
-    pos = (x, y + text_h + font_scale)
-    cv2.putText(img, text, pos, font, font_scale, text_color, font_thickness, cv2.LINE_AA)
+    bg_h = int(text_h * 1.35)  # expand the background height a bit
+    cv2.rectangle(img, (x, y), (x + text_w, y + bg_h), text_color_bg, -1)
+    # Every coordinate must be an int: cv2.putText rejects float origins, and a
+    # fractional font_scale used to leak into this sum and raise. Callers that
+    # wrapped the call in try/except then lost their labels silently.
+    baseline = (x, int(y + text_h + max(1.0, font_scale)))
+    cv2.putText(img, text, baseline, font, font_scale, text_color, font_thickness, cv2.LINE_AA)
 
 
 def draw_box(img, pt1, pt2, color, thickness, r, d):

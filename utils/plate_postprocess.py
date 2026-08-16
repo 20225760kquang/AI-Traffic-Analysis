@@ -1,0 +1,434 @@
+"""
+Vietnamese license plate post-processing.
+
+Single source of truth for everything that happens between "OCR returned some
+text" and "we have a plate number we are willing to show".  Previously this
+logic was duplicated in four places (``utils/traffic_analysis.py``,
+``scripts/test_ocr.py``, ``webapp/backend/main.py``,
+``scripts/parking_services.py``) and had already drifted apart.
+
+Contents:
+  * canonicalisation      - strip separators so plates can be compared
+  * grammar validation    - real Vietnamese plate structure, per plate family
+  * character correction  - fix OCR digit/letter confusion using the position
+                            the character sits at
+  * colour classification - white / yellow / blue / red background
+  * PlateRecognizer       - the seam that lets the OCR engine be swapped
+                            without touching the pipeline
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import List, Optional, Protocol, Tuple
+
+import cv2
+import numpy as np
+
+# --------------------------------------------------------------------------
+# Canonical form
+# --------------------------------------------------------------------------
+
+_NON_PLATE_CHARS = re.compile(r"[^A-Za-z0-9]")
+
+# Text that the plate detector picks up from signage, adverts and video-player
+# overlays rather than from an actual plate.
+_OBVIOUS_NON_PLATE = re.compile(
+    r"^(START|PAUSE|STOP|PLAY|LIVE|HONDA|YAMAHA|SUZUKI|PIAGGIO|VESPA|SYM|VIE|VIETNAM)$",
+    re.IGNORECASE,
+)
+
+
+def canonical(text: str) -> str:
+    """Uppercase alphanumerics only - the form used for comparison and matching.
+
+    ``29-M1 958.47`` and ``29M195847`` both canonicalise to ``29M195847``, so a
+    plate read at the gate can be matched against a registered-vehicle list
+    regardless of how the separators came out of OCR.
+    """
+    if not text:
+        return ""
+    return _NON_PLATE_CHARS.sub("", text).upper()
+
+
+# --------------------------------------------------------------------------
+# Grammar
+# --------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class PlateFormat:
+    """One accepted plate layout, described over the canonical form."""
+
+    name: str
+    pattern: re.Pattern
+    # Expected character class per group: "D" = digits, "L" = letters,
+    # "M" = mixed (letter or digit).  Used to drive character correction.
+    group_kinds: Tuple[str, ...]
+    display: str  # how to re-assemble the groups for humans
+
+
+# Order matters.  ``15A62607`` could be parsed as seri "A6" + "2607" or seri
+# "A" + "62607"; the real plate is 15A-626.07, so five-digit forms are tried
+# before four-digit ones, and letter+digit seri before single-letter seri.
+PLATE_FORMATS: Tuple[PlateFormat, ...] = (
+    # --- civil: province + seri + 5-digit serial (current standard) ---
+    PlateFormat("oto_seri_chu_so",
+                re.compile(r"^(\d{2})([A-Z]\d)(\d{5})$"), ("D", "M", "D"), "{0}{1}-{2a}.{2b}"),
+    PlateFormat("oto_seri_2_chu",
+                re.compile(r"^(\d{2})([A-Z]{2})(\d{5})$"), ("D", "L", "D"), "{0}{1}-{2a}.{2b}"),
+    PlateFormat("oto_seri_1_chu",
+                re.compile(r"^(\d{2})([A-Z])(\d{5})$"), ("D", "L", "D"), "{0}{1}-{2a}.{2b}"),
+    # --- civil: 4-digit serial (older plates, still on the road) ---
+    PlateFormat("oto_4so_seri_chu_so",
+                re.compile(r"^(\d{2})([A-Z]\d)(\d{4})$"), ("D", "M", "D"), "{0}{1}-{2}"),
+    PlateFormat("oto_4so_seri_2_chu",
+                re.compile(r"^(\d{2})([A-Z]{2})(\d{4})$"), ("D", "L", "D"), "{0}{1}-{2}"),
+    PlateFormat("oto_4so_seri_1_chu",
+                re.compile(r"^(\d{2})([A-Z])(\d{4})$"), ("D", "L", "D"), "{0}{1}-{2}"),
+    # --- military: two letters then digits, no province code ---
+    PlateFormat("quan_doi",
+                re.compile(r"^([A-Z]{2})(\d{4,6})$"), ("L", "D"), "{0}-{1}"),
+)
+
+# Diplomatic plates keep the province code but use a reserved seri.
+_DIPLOMATIC_SERI = ("NG", "NN", "QT")
+
+# Letters that do not appear on Vietnamese plates (they are too easily confused
+# with digits).  Correction never produces these.
+#
+# NOTE: derived from the plate families above plus the samples in data/assets;
+# confirm against a larger real sample before treating as exhaustive.
+FORBIDDEN_LETTERS = frozenset("IJOQW")
+
+# OCR confusions, applied only where the grammar says the character class is wrong.
+_TO_DIGIT = {"O": "0", "D": "0", "Q": "0", "I": "1", "L": "1", "J": "1",
+             "Z": "2", "S": "5", "G": "6", "T": "7", "B": "8"}
+_TO_LETTER = {"0": "D", "2": "Z", "4": "A", "5": "S", "6": "G", "8": "B"}
+
+
+def _kind_of_each_char(text: str, fmt: PlateFormat) -> Optional[List[str]]:
+    """Expected character class for every position, or None if `text` doesn't fit."""
+    m = fmt.pattern.match(text)
+    if not m:
+        return None
+    kinds: List[str] = []
+    for group_text, kind in zip(m.groups(), fmt.group_kinds):
+        kinds.extend([kind] * len(group_text))
+    return kinds
+
+
+def _shape_of(text: str) -> str:
+    """Positional signature: D for digit, L for letter."""
+    return "".join("D" if c.isdigit() else "L" for c in text)
+
+
+def correct_characters(text: str) -> str:
+    """Fix digit/letter confusion using the position each character sits at.
+
+    OCR reads the seri of ``36-B7 928.47`` as ``8`` about as often as ``B``.
+    A position-blind fixer cannot tell the two apart; this one can, because the
+    grammar says position 2 of a civil plate must be a letter.
+
+    Tries every accepted format, keeping the correction that needs the fewest
+    edits.  Returns the input unchanged when nothing fits.
+    """
+    canon = canonical(text)
+    if not canon:
+        return ""
+
+    best: Optional[str] = None
+    best_edits = 10**6
+
+    for fmt in PLATE_FORMATS:
+        # Build the character-class template this format wants, by matching
+        # against the *shape* the text would need rather than the text itself.
+        for candidate in _candidates_for_format(canon, fmt):
+            kinds = _kind_of_each_char(candidate, fmt)
+            if kinds is None:
+                continue
+            edits = sum(1 for a, b in zip(canon, candidate) if a != b)
+            if edits < best_edits:
+                best, best_edits = candidate, edits
+
+    return best if best is not None else canon
+
+
+def _candidates_for_format(canon: str, fmt: PlateFormat) -> List[str]:
+    """Rewrite `canon` so it could satisfy `fmt`, fixing class mismatches."""
+    # Work out the length layout this format implies for a string of this length.
+    template = _template_for(len(canon), fmt)
+    if template is None:
+        return []
+
+    out = []
+    for ch, want in zip(canon, template):
+        if want == "D" and ch.isalpha():
+            out.append(_TO_DIGIT.get(ch, ch))
+        elif want == "L" and ch.isdigit():
+            out.append(_TO_LETTER.get(ch, ch))
+        elif want == "L" and ch in FORBIDDEN_LETTERS:
+            # A letter position that came back as a letter VN never uses -
+            # the underlying glyph is almost certainly a digit-lookalike.
+            out.append(ch)
+        else:
+            out.append(ch)
+    return ["".join(out)]
+
+
+def _template_for(length: int, fmt: PlateFormat) -> Optional[str]:
+    """Positional class template for a canonical string of the given length."""
+    layouts = {
+        "oto_seri_chu_so":      (2, 2, 5, "DD", "LM", "DDDDD"),
+        "oto_seri_2_chu":       (2, 2, 5, "DD", "LL", "DDDDD"),
+        "oto_seri_1_chu":       (2, 1, 5, "DD", "L",  "DDDDD"),
+        "oto_4so_seri_chu_so":  (2, 2, 4, "DD", "LM", "DDDD"),
+        "oto_4so_seri_2_chu":   (2, 2, 4, "DD", "LL", "DDDD"),
+        "oto_4so_seri_1_chu":   (2, 1, 4, "DD", "L",  "DDDD"),
+        "quan_doi":             (2, 0, 4, "LL", "",   "DDDD"),
+    }
+    spec = layouts.get(fmt.name)
+    if spec is None:
+        return None
+    a, b, c, ta, tb, tc = spec
+    if fmt.name == "quan_doi":
+        # digits part is 4-6 long
+        if not (6 <= length <= 8):
+            return None
+        return "LL" + "D" * (length - 2)
+    if length != a + b + c:
+        return None
+    return ta + tb + tc
+
+
+def _formats_for(raw_hint: Optional[str]) -> Tuple[PlateFormat, ...]:
+    """Order the candidate formats, using separators in the raw OCR text.
+
+    ``29V36367`` is genuinely ambiguous on its own: it can be seri ``V`` with a
+    five-digit serial, or seri ``V3`` with a four-digit serial.  The raw text
+    resolves it, because Vietnamese plates group a five-digit serial as 3.2 -
+    so a dot means five digits, and its absence points to four.
+
+    Only the displayed form differs; the canonical form is identical either
+    way, so gate matching is unaffected by a wrong guess here.
+    """
+    if raw_hint and "." in raw_hint:
+        return PLATE_FORMATS  # default order already prefers 5-digit serials
+    if raw_hint:
+        four_first = [f for f in PLATE_FORMATS if "_4so_" in f.name]
+        rest = [f for f in PLATE_FORMATS if "_4so_" not in f.name]
+        return tuple(four_first + rest)
+    return PLATE_FORMATS
+
+
+def parse_plate(text: str, raw_hint: Optional[str] = None) -> Optional[Tuple[str, str]]:
+    """Return ``(format_name, canonical)`` when `text` is a valid VN plate."""
+    canon = canonical(text)
+    if not canon or _OBVIOUS_NON_PLATE.match(canon):
+        return None
+    for fmt in _formats_for(raw_hint):
+        m = fmt.pattern.match(canon)
+        if not m:
+            continue
+        # Reject letters that Vietnamese plates never use.
+        letters = [c for c in canon if c.isalpha()]
+        if any(c in FORBIDDEN_LETTERS for c in letters):
+            continue
+        if fmt.name.startswith("oto"):
+            province = int(canon[:2])
+            if not 11 <= province <= 99:
+                continue
+        return fmt.name, canon
+    return None
+
+
+def is_valid_plate(text: str, raw_hint: Optional[str] = None) -> bool:
+    """Whether `text` is a structurally valid Vietnamese plate."""
+    return parse_plate(text, raw_hint) is not None
+
+
+def format_plate(text: str, raw_hint: Optional[str] = None) -> str:
+    """Human-readable form, e.g. ``29M195847`` -> ``29M1-958.47``."""
+    parsed = parse_plate(text, raw_hint)
+    if parsed is None:
+        return canonical(text)
+    fmt_name, canon = parsed
+    fmt = next(f for f in _formats_for(raw_hint) if f.name == fmt_name)
+    m = fmt.pattern.match(canon)
+    groups = m.groups()
+    if fmt_name == "quan_doi":
+        return f"{groups[0]}-{groups[1]}"
+    province, seri, serial = groups
+    if len(serial) == 5:
+        return f"{province}{seri}-{serial[:3]}.{serial[3:]}"
+    return f"{province}{seri}-{serial}"
+
+
+def is_diplomatic(text: str) -> bool:
+    canon = canonical(text)
+    return len(canon) >= 4 and canon[2:4] in _DIPLOMATIC_SERI
+
+
+# --------------------------------------------------------------------------
+# Plate background colour
+# --------------------------------------------------------------------------
+
+# BGR colours used to draw each plate family on screen, chosen so a guard can
+# tell the families apart at a glance.
+PLATE_COLOR_BGR = {
+    "white": (255, 255, 255),
+    "yellow": (0, 215, 255),
+    "blue": (255, 128, 0),
+    "red": (0, 0, 255),
+    "unknown": (200, 200, 200),
+}
+
+PLATE_COLOR_MEANING = {
+    "white": "dan su",
+    "yellow": "kinh doanh van tai",
+    "blue": "co quan nha nuoc",
+    "red": "quan doi",
+    "unknown": "khong xac dinh",
+}
+
+
+def classify_plate_color(plate_bgr: np.ndarray) -> Tuple[str, float]:
+    """Classify the plate background as white / yellow / blue / red.
+
+    Works on the plate crop the detector already produced, so it costs a few
+    hundred microseconds and needs no model.  Returns ``(colour, share)`` where
+    `share` is the fraction of sampled pixels supporting the decision.
+    """
+    if plate_bgr is None or plate_bgr.size == 0:
+        return "unknown", 0.0
+
+    h, w = plate_bgr.shape[:2]
+    if h < 6 or w < 6:
+        return "unknown", 0.0
+
+    # Trim the border: plate frames and the surrounding bodywork are not the
+    # background we want to measure.
+    my, mx = max(1, int(h * 0.18)), max(1, int(w * 0.18))
+    inner = plate_bgr[my:h - my, mx:w - mx]
+    if inner.size == 0:
+        inner = plate_bgr
+
+    hsv = cv2.cvtColor(inner, cv2.COLOR_BGR2HSV)
+    H, S, V = hsv[..., 0].astype(np.int16), hsv[..., 1].astype(np.int16), hsv[..., 2].astype(np.int16)
+    total = H.size
+
+    # Red wraps around the hue circle - both ends must be counted, which the
+    # unused COLOR_HSV table in utils.py got wrong.
+    masks = {
+        "red": (((H <= 10) | (H >= 170)) & (S >= 90) & (V >= 60)),
+        "blue": ((H >= 95) & (H <= 135) & (S >= 90) & (V >= 50)),
+        "yellow": ((H >= 15) & (H <= 38) & (S >= 90) & (V >= 110)),
+        "white": ((S <= 55) & (V >= 140)),
+    }
+    shares = {name: float(m.sum()) / total for name, m in masks.items()}
+
+    best = max(shares, key=shares.get)
+    if shares[best] < 0.18:
+        return "unknown", shares[best]
+    return best, shares[best]
+
+
+# --------------------------------------------------------------------------
+# Recognition result + the swappable recogniser seam
+# --------------------------------------------------------------------------
+
+@dataclass
+class PlateReading:
+    """Everything known about one plate read."""
+
+    text: str = ""            # display form, e.g. "29M1-958.47"
+    canonical: str = ""       # comparison form, e.g. "29M195847"
+    raw_text: str = ""        # exactly what the OCR engine returned
+    ocr_conf: float = 0.0     # recogniser confidence
+    is_valid: bool = False    # passes Vietnamese plate grammar
+    plate_format: str = ""    # which family it matched
+    color: str = "unknown"
+    color_conf: float = 0.0
+    corrections: int = 0      # characters the position-aware fixer had to change
+
+    @property
+    def score(self) -> float:
+        """Combined trust score used to pick the best read of a vehicle.
+
+        Three effects, in order of weight:
+
+        * a read that parses as a real plate outranks one that does not, so
+          confident advertising text never beats a slightly-less-confident
+          plate;
+        * every character the corrector had to change costs a little, because
+          heavy correction can manufacture a plausible plate out of a bad read;
+        * OCR confidence breaks the remaining ties.
+        """
+        penalty = 0.9 ** self.corrections
+        return self.ocr_conf * (1.0 + 0.5 * float(self.is_valid)) * penalty
+
+
+class PlateRecognizer(Protocol):
+    """The seam.
+
+    Any callable with this shape can drive the pipeline, so the recogniser can
+    be swapped (a different PaddleOCR variant, a plate-specific model, a YOLO
+    character detector) by changing one construction site rather than editing
+    the pipeline.
+    """
+
+    def __call__(self, plate_bgr: np.ndarray) -> Tuple[str, float]:
+        """Return ``(raw_text, mean_confidence)`` for one plate crop."""
+        ...
+
+
+class PaddlePlateRecognizer:
+    """Default recogniser: PaddleOCR's text recognition pipeline."""
+
+    def __init__(self, ocr):
+        self._ocr = ocr
+
+    def __call__(self, plate_bgr: np.ndarray) -> Tuple[str, float]:
+        if plate_bgr is None or plate_bgr.size == 0:
+            return "", 0.0
+        try:
+            results = self._ocr.predict(input=plate_bgr)
+        except Exception:
+            return "", 0.0
+        if not results:
+            return "", 0.0
+
+        texts = results[0].get("rec_texts", []) or []
+        scores = results[0].get("rec_scores", []) or []
+        raw = " ".join(texts)
+        conf = float(sum(scores) / len(scores)) if scores else 0.0
+        return raw, conf
+
+
+def read_plate(
+    plate_bgr: np.ndarray,
+    recognizer: PlateRecognizer,
+    classify_color: bool = True,
+) -> PlateReading:
+    """Run the recogniser over one plate crop and post-process the result."""
+    raw, conf = recognizer(plate_bgr)
+
+    before = canonical(raw)
+    corrected = correct_characters(raw)
+    parsed = parse_plate(corrected, raw_hint=raw)
+    edits = sum(1 for a, b in zip(before, corrected) if a != b)
+
+    reading = PlateReading(
+        raw_text=raw,
+        ocr_conf=conf,
+        canonical=corrected,
+        text=format_plate(corrected, raw_hint=raw) if parsed else before,
+        is_valid=parsed is not None,
+        plate_format=parsed[0] if parsed else "",
+        corrections=edits,
+    )
+
+    if classify_color:
+        reading.color, reading.color_conf = classify_plate_color(plate_bgr)
+
+    return reading

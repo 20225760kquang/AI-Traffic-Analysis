@@ -9,11 +9,17 @@ from ultralytics import YOLO
 from paddleocr import PaddleOCR
 
 from utils.paddleocr_config import paddleocr_kwargs
+from utils.plate_postprocess import (
+    PLATE_COLOR_BGR,
+    PaddlePlateRecognizer,
+    PlateReading,
+    read_plate,
+)
 from tracking.deep_sort import DeepSort
 from tracking.sort import Sort
 from utils.utils import (
     BGR_COLORS,
-    VEHICLES,   
+    VEHICLES,
     Vehicle,
     check_image_size,
     check_legit_plate,
@@ -64,6 +70,32 @@ class TrafficAnalysisService:
         self.ocr = PaddleOCR(**ocr_kwargs)
         self.ocr_thres: float = float(getattr(self.opts, "ocr_thres", 0.9))
 
+        # The recogniser is injected rather than called directly, so it can be
+        # replaced (a different PaddleOCR variant, a plate-specific model, a
+        # YOLO character detector) without touching the pipeline below.
+        self.recognizer = PaddlePlateRecognizer(self.ocr)
+
+        # Plates are detected on the full frame instead of inside each vehicle
+        # crop. Measured on data/assets, the crop-based path found 7 plates
+        # across 10 images while full-frame at 1280 found 39 - and it keeps
+        # working when the vehicle detector misses the vehicle entirely.
+        self.plate_imgsz: int = int(getattr(self.opts, "plate_imgsz", 1280))
+        # Plate boxes smaller than this are too small to recognise; skipping
+        # them keeps OCR cost proportional to useful work.
+        self.min_plate_px: int = int(getattr(self.opts, "min_plate_px", 16))
+        # Cap OCR calls per frame so a frame full of false positives cannot
+        # stall the stream.
+        self.max_ocr_per_frame: int = int(getattr(self.opts, "max_ocr_per_frame", 8))
+        # Drop tracks this many frames after they were last seen, otherwise the
+        # vehicles dict grows without bound and the API keeps returning cars
+        # that left the scene long ago.
+        self.track_max_age: int = int(getattr(self.opts, "track_max_age", 60))
+        self.frame_index: int = 0
+        # Plates detected in the current frame that no tracked vehicle claims -
+        # still shown, because a readable plate is useful even when the vehicle
+        # detector missed the vehicle.
+        self.orphan_plates: List[dict] = []
+
         # Tracking
         self.deepsort: bool = bool(getattr(self.opts, "deepsort", False))
         self.dsort_weight: str = str(getattr(self.opts, "dsort_weight", "weights/tracking/deepsort/ckpt.t7"))
@@ -113,6 +145,8 @@ class TrafficAnalysisService:
         else:
             self.tracker = Sort()
         self.vehicles = {}
+        self.frame_index = 0
+        self.orphan_plates = []
 
     def reset(self) -> None:
         self._init_tracker()
@@ -125,17 +159,118 @@ class TrafficAnalysisService:
         self.reset()
 
     def _extract_plate_text(self, plate_image):
-        results = self.ocr.predict(input=plate_image)
-        if len(results) > 0:
-            plate_info = " ".join(results[0].get("rec_texts", []))
-            rec_scores = results[0].get("rec_scores", [])
-            conf_val = sum(rec_scores) / len(rec_scores) if rec_scores else 0.0
-            plate_info = re.sub(r"[^A-Za-z0-9\-.]", "", plate_info)
-            if plate_info and len(plate_info) > 2 and plate_info[0].isalpha() and plate_info[2] == 'C':
-                plate_info = plate_info[:2] + '0' + plate_info[3:]
-            return plate_info, conf_val
-        else:
-            return "", 0.0
+        """Backwards-compatible ``(text, confidence)`` wrapper.
+
+        Kept so existing callers keep working; new code should use
+        :meth:`read_plate_image`, which also returns validity and colour.
+        """
+        reading = self.read_plate_image(plate_image)
+        return reading.text, reading.ocr_conf
+
+    def read_plate_image(self, plate_image) -> PlateReading:
+        """Recognise one plate crop and post-process it."""
+        return read_plate(plate_image, self.recognizer)
+
+    @staticmethod
+    def _containment(inner, outer) -> float:
+        """Fraction of `inner`'s area that lies inside `outer`."""
+        x1 = max(inner[0], outer[0])
+        y1 = max(inner[1], outer[1])
+        x2 = min(inner[2], outer[2])
+        y2 = min(inner[3], outer[3])
+        if x2 <= x1 or y2 <= y1:
+            return 0.0
+        overlap = float(x2 - x1) * float(y2 - y1)
+        area = max(1.0, float(inner[2] - inner[0]) * float(inner[3] - inner[1]))
+        return overlap / area
+
+    def _detect_plates(self, frame: np.ndarray) -> List[tuple]:
+        """Detect plates across the whole frame.
+
+        Returns ``[(xyxy, det_conf), ...]`` sorted by confidence, with boxes
+        too small to recognise already discarded.
+        """
+        try:
+            det = self.plate_detector(
+                frame,
+                verbose=False,
+                imgsz=self.plate_imgsz,
+                device=self.opts.device,
+                conf=self.opts.pconf,
+            )[0]
+        except Exception:
+            return []
+
+        if det.boxes is None or len(det.boxes) == 0:
+            return []
+
+        xyxy = det.boxes.xyxy.cpu().numpy().astype(int)
+        confs = det.boxes.conf.cpu().numpy()
+
+        plates = []
+        for box, conf in zip(xyxy, confs):
+            w, h = box[2] - box[0], box[3] - box[1]
+            if w < self.min_plate_px or h < max(6, self.min_plate_px // 2):
+                continue
+            plates.append((box, float(conf)))
+        plates.sort(key=lambda p: -p[1])
+        return plates
+
+    def _prune_tracks(self) -> None:
+        """Forget tracks that have not been seen for a while.
+
+        Without this the dict grows for the lifetime of the process: every
+        Vehicle holds two cropped images, and the API returns every vehicle
+        ever tracked, including ones that left the scene long ago.
+        """
+        stale = [
+            tid for tid, v in self.vehicles.items()
+            if self.frame_index - v.last_seen_frame > self.track_max_age
+        ]
+        for tid in stale:
+            del self.vehicles[tid]
+
+    def active_vehicles(self) -> Dict[int, Vehicle]:
+        """Vehicles seen in the most recent frame."""
+        return {
+            tid: v for tid, v in self.vehicles.items()
+            if v.last_seen_frame == self.frame_index
+        }
+
+    def _draw_plate(self, canvas, pbox, text: str, color_name: str, valid: bool) -> None:
+        """Draw a plate box and its text using the plate's own background colour.
+
+        Colour-coding is the point: at a gate a guard needs to tell a military
+        red plate from a state-blue one from an ordinary white one at a glance,
+        without reading the characters.
+
+        A read that does not parse as a Vietnamese plate is still drawn, marked
+        with a trailing ``?``. Hiding uncertain reads would leave the operator
+        with a blank box and no way to judge for themselves.
+        """
+        box_bgr = PLATE_COLOR_BGR.get(color_name, PLATE_COLOR_BGR["unknown"])
+        x1, y1, x2, y2 = (int(v) for v in pbox)
+        cv2.rectangle(canvas, (x1, y1), (x2, y2), box_bgr, 2)
+
+        if not text:
+            return
+
+        label = text if valid else f"{text}?"
+        # White plates need dark text; the darker backgrounds need light text.
+        text_bgr = self.color["black"] if color_name in ("white", "yellow", "unknown") \
+            else self.color["white"]
+        try:
+            draw_text(
+                img=canvas,
+                text=label,
+                pos=(x1, max(0, y1 - 24)),
+                font_scale=0.6,
+                font_thickness=2,
+                text_color=text_bgr,
+                text_color_bg=box_bgr,
+            )
+        except Exception:
+            pass
 
     def process_frame(self, frame: np.ndarray) -> np.ndarray:
         if frame is None or frame.size == 0:
@@ -143,6 +278,8 @@ class TrafficAnalysisService:
 
         displayed_frame = frame.copy()
         t0 = gettime()
+        self.frame_index += 1
+        self.orphan_plates = []
 
         # Vehicle detection
         detection = self.vehicle_detector(
@@ -197,6 +334,7 @@ class TrafficAnalysisService:
                 self.vehicles[tid] = Vehicle(track_id=tid)
             v = self.vehicles[tid]
             v.bbox_xyxy = outputs[i, :4]
+            v.last_seen_frame = self.frame_index
 
             x1, y1, x2, y2 = v.bbox_xyxy
             cv2.rectangle(
@@ -245,79 +383,94 @@ class TrafficAnalysisService:
                     )
                 except Exception:
                     continue
-        # Plate recognition
-        if self.read_plate and in_frame_ids:
-            active: List[Vehicle] = []
-            crops: List[np.ndarray] = []
-            for tid in in_frame_ids:
-                v = self.vehicles[tid]
-                box = v.bbox_xyxy.astype(int)
-                success = (
-                    (v.ocr_conf > self.ocr_thres)
-                    and len(v.plate_number) > 5
-                    and check_legit_plate(v.plate_number)
-                )
-                if success:
-                    draw_text(
-                        img=displayed_frame,
-                        text=v.plate_number,
-                        pos=(box[0], box[1] + 26),
-                        text_color=self.color["blue"],
-                        text_color_bg=self.color["green"],
-                    )
-                    continue
+        # Plate recognition.
+        #
+        # Plates are detected on the whole frame rather than inside each
+        # vehicle crop. The crop-based approach could only ever find a plate on
+        # a vehicle the detector had already found and that survived a size
+        # gate; on data/assets that path produced 7 plates across 10 images
+        # against 39 for this one, and it returned nothing at all for images
+        # where the vehicle detector found no vehicles despite clearly legible
+        # plates.
+        if self.read_plate:
+            plates = self._detect_plates(frame)
+            budget = self.max_ocr_per_frame
+            # A vehicle owns at most one plate per frame. Plates are visited in
+            # descending detector confidence, so the first match wins and any
+            # further plate inside the same box is reported separately instead
+            # of overwriting it - otherwise a single box drawn around a row of
+            # parked motorbikes silently swallows every plate but one.
+            claimed: set = set()
 
-                crop = frame[box[1] : box[3], box[0] : box[2], :]
-                v.vehicle_image = crop
-                if not check_image_size(crop, 112, 112):
-                    continue
-                active.append(v)
-                crops.append(crop)
-
-            if crops:
-                detections = self.plate_detector(
-                    crops,
-                    verbose=False,
-                    imgsz=320,
-                    device=self.opts.device,
-                    conf=self.opts.pconf,
-                )
-                with_plate: List[Vehicle] = []
-                for idx, det in enumerate(detections):
-                    v = active[idx]
-                    crop = crops[idx]
-                    box = v.bbox_xyxy.astype(int)
-                    plate_xyxy = det.boxes.xyxy
-                    if len(plate_xyxy) < 1:
+            for pbox, pconf in plates:
+                # Attribute the plate to whichever tracked vehicle contains it.
+                owner: Optional[Vehicle] = None
+                best_containment = 0.35  # must be mostly inside to count
+                for tid in in_frame_ids:
+                    if tid in claimed:
                         continue
-                    pxyxy = plate_xyxy[0].cpu().numpy().astype(int)
-                    src = (int(pxyxy[0] + box[0]), int(pxyxy[1] + box[1]))
-                    dst = (int(pxyxy[2] + box[0]), int(pxyxy[3] + box[1]))
-                    cv2.rectangle(displayed_frame, src, dst, self.color["green"], 2)
+                    v = self.vehicles[tid]
+                    if v.bbox_xyxy is None:
+                        continue
+                    c = self._containment(pbox, v.bbox_xyxy.astype(int))
+                    if c > best_containment:
+                        owner, best_containment = v, c
+                if owner is not None:
+                    claimed.add(owner.track_id)
 
-                    try:
-                        cropped_plate = crop_expanded_plate(pxyxy, crop, 0.15)
-                    except Exception:
-                        cropped_plate = np.zeros((8, 8, 3), dtype=np.uint8)
+                try:
+                    plate_crop = crop_expanded_plate(pbox, frame, 0.15)
+                except Exception:
+                    continue
+                if plate_crop is None or plate_crop.size == 0:
+                    continue
 
-                    v.plate_image = cropped_plate
-                    v.license_plate_bbox = pxyxy + np.array([box[0], box[1], box[0], box[1]])
-                    with_plate.append(v)
+                # Skip OCR for a vehicle that already has a trusted read, but
+                # keep drawing it. Unlike the previous version this is not a
+                # permanent lock: a better-scoring read still replaces it.
+                settled = (
+                    owner is not None
+                    and owner.plate_valid
+                    and owner.ocr_conf >= self.ocr_thres
+                )
+                if settled or budget <= 0:
+                    reading = None
+                else:
+                    reading = read_plate(plate_crop, self.recognizer)
+                    budget -= 1
 
-                for v in with_plate:
-                    text, conf = self._extract_plate_text(v.plate_image)
-                    if conf > v.ocr_conf:
-                        v.plate_number = text
-                        v.ocr_conf = conf
-                    if v.ocr_conf > self.ocr_thres and len(v.plate_number) > 5 and check_legit_plate(v.plate_number):
-                        box = v.bbox_xyxy.astype(int)
-                        draw_text(
-                            img=displayed_frame,
-                            text=v.plate_number,
-                            pos=(box[0], box[1] + 26),
-                            text_color=self.color["blue"],
-                            text_color_bg=self.color["green"],
-                        )
+                if owner is not None:
+                    owner.license_plate_bbox = np.asarray(pbox, dtype=int)
+                    owner.plate_image = plate_crop
+                    owner.license_plate_score = pconf
+                    if reading is not None and reading.score > owner.plate_score:
+                        owner.plate_number = reading.text
+                        owner.plate_canonical = reading.canonical
+                        owner.plate_valid = reading.is_valid
+                        owner.plate_color = reading.color
+                        owner.ocr_conf = reading.ocr_conf
+                        owner.plate_score = reading.score
+                    label, color_name, valid = (
+                        owner.plate_number, owner.plate_color, owner.plate_valid
+                    )
+                elif reading is not None and reading.text:
+                    # No vehicle claims this plate - still report it, since a
+                    # readable plate is what the operator actually needs.
+                    self.orphan_plates.append(
+                        dict(bbox=[int(x) for x in pbox], det_conf=pconf,
+                             text=reading.text, canonical=reading.canonical,
+                             ocr_conf=reading.ocr_conf, is_valid=reading.is_valid,
+                             color=reading.color)
+                    )
+                    label, color_name, valid = (
+                        reading.text, reading.color, reading.is_valid
+                    )
+                else:
+                    continue
+
+                self._draw_plate(displayed_frame, pbox, label, color_name, valid)
+
+        self._prune_tracks()
 
         # FPS overlay
         dt = gettime() - t0

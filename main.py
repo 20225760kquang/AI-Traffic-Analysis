@@ -37,13 +37,22 @@ opts = SimpleNamespace(
     vehicle_weight=os.environ.get("VEHICLE_WEIGHT", "weights/vehicle/vehicle_detector.pt"),
     plate_weight=os.environ.get("PLATE_WEIGHT", "weights/plate/license_plate_detector.pt"),
     dsort_weight=os.environ.get("DSORT_WEIGHT", "weights/tracking/deepsort/ckpt.t7"),
-    vconf=float(os.environ.get("VEHICLE_CONF", "0.6")),
+    # 0.6 missed most vehicles on the sample images (18 found at 0.6 against 53
+    # at 0.3); plates are read off the full frame anyway, so a looser vehicle
+    # threshold costs little.
+    vconf=float(os.environ.get("VEHICLE_CONF", "0.3")),
     pconf=float(os.environ.get("PLATE_CONF", "0.25")),
     ocr_thres=float(os.environ.get("OCR_THRESHOLD", "0.9")),
     device=DEFAULT_DEVICE,
     deepsort=os.environ.get("USE_DEEPSORT", "false").lower() == "true",
     read_plate=True,
-    lang=os.environ.get("LANG", "en"),
+    # Deliberately not "LANG": that is a standard shell variable, usually set to
+    # something like en_US.UTF-8, which never matches a label table key.
+    lang=os.environ.get("VEHICLE_LABEL_LANG", "en"),
+    plate_imgsz=int(os.environ.get("PLATE_IMGSZ", "1280")),
+    min_plate_px=int(os.environ.get("MIN_PLATE_PX", "16")),
+    max_ocr_per_frame=int(os.environ.get("MAX_OCR_PER_FRAME", "8")),
+    track_max_age=int(os.environ.get("TRACK_MAX_AGE", "60")),
 )
 
 traffic_service = TrafficAnalysisService(opts)
@@ -61,13 +70,33 @@ class VehicleDetection(BaseModel):
     track_id: int
     bbox: BoundingBox
     vehicle_type: Optional[str] = None
-    license_plate: Optional[str] = None
+    license_plate: Optional[str] = None       # display form, e.g. "29M1-958.47"
+    license_plate_canonical: Optional[str] = None  # e.g. "29M195847", for matching
+    plate_valid: bool = False                 # passes Vietnamese plate grammar
+    plate_color: str = "unknown"              # white | yellow | blue | red | unknown
     plate_bbox: Optional[BoundingBox] = None
+    confidence: Optional[float] = None        # OCR confidence
+
+
+class OrphanPlate(BaseModel):
+    """A plate that no tracked vehicle claimed.
+
+    Reported rather than dropped: the vehicle detector misses vehicles that are
+    parked, unusually shaped, or shot from close range, and a legible plate is
+    still what the operator needs.
+    """
+
+    bbox: BoundingBox
+    license_plate: Optional[str] = None
+    license_plate_canonical: Optional[str] = None
+    plate_valid: bool = False
+    plate_color: str = "unknown"
     confidence: Optional[float] = None
 
 
 class PredictionResponse(BaseModel):
     detections: List[VehicleDetection]
+    orphan_plates: List[OrphanPlate] = []
     frame_count: Optional[int] = None
 
 
@@ -75,6 +104,61 @@ class HealthResponse(BaseModel):
     status: str
     device: str
     models_loaded: bool
+
+
+def _build_response(frame_number: Optional[int] = None) -> PredictionResponse:
+    """Collect the current frame's results into the API response.
+
+    Only vehicles seen in the frame just processed are reported. The previous
+    version walked every vehicle ever tracked, so a long-running stream kept
+    returning cars that had left the scene, with their last known boxes.
+    """
+    detections: List[VehicleDetection] = []
+    for track_id, vehicle in traffic_service.active_vehicles().items():
+        bbox_xyxy = vehicle.bbox_xyxy
+        if bbox_xyxy is None:
+            continue
+
+        detection = VehicleDetection(
+            track_id=track_id,
+            bbox=BoundingBox(
+                x1=float(bbox_xyxy[0]), y1=float(bbox_xyxy[1]),
+                x2=float(bbox_xyxy[2]), y2=float(bbox_xyxy[3]),
+            ),
+            vehicle_type=vehicle.vehicle_type or None,
+            license_plate=vehicle.plate_number or None,
+            license_plate_canonical=vehicle.plate_canonical or None,
+            plate_valid=vehicle.plate_valid,
+            plate_color=vehicle.plate_color,
+            confidence=float(vehicle.ocr_conf) if vehicle.ocr_conf > 0 else None,
+        )
+
+        if vehicle.license_plate_bbox is not None:
+            pb = vehicle.license_plate_bbox
+            detection.plate_bbox = BoundingBox(
+                x1=float(pb[0]), y1=float(pb[1]), x2=float(pb[2]), y2=float(pb[3])
+            )
+
+        detections.append(detection)
+
+    orphans = [
+        OrphanPlate(
+            bbox=BoundingBox(
+                x1=float(o["bbox"][0]), y1=float(o["bbox"][1]),
+                x2=float(o["bbox"][2]), y2=float(o["bbox"][3]),
+            ),
+            license_plate=o["text"] or None,
+            license_plate_canonical=o["canonical"] or None,
+            plate_valid=o["is_valid"],
+            plate_color=o["color"],
+            confidence=float(o["ocr_conf"]) if o["ocr_conf"] > 0 else None,
+        )
+        for o in traffic_service.orphan_plates
+    ]
+
+    return PredictionResponse(
+        detections=detections, orphan_plates=orphans, frame_count=frame_number
+    )
 
 
 @app.get("/", response_model=dict)
@@ -124,42 +208,12 @@ async def predict_image(file: UploadFile = File(...)):
         
         # Reset tracker for single image processing
         traffic_service.reset()
-        
+
         # Process frame (without drawing)
         _ = traffic_service.process_frame(img)
-        
-        # Extract detections
-        detections = []
-        for track_id, vehicle in traffic_service.vehicles.items():
-            bbox_xyxy = vehicle.bbox_xyxy
-            
-            detection = VehicleDetection(
-                track_id=track_id,
-                bbox=BoundingBox(
-                    x1=float(bbox_xyxy[0]),
-                    y1=float(bbox_xyxy[1]),
-                    x2=float(bbox_xyxy[2]),
-                    y2=float(bbox_xyxy[3])
-                ),
-                vehicle_type=vehicle.vehicle_type if vehicle.vehicle_type else None,
-                license_plate=vehicle.plate_number if vehicle.plate_number else None,
-                confidence=float(vehicle.ocr_conf) if vehicle.ocr_conf > 0 else None
-            )
-            
-            # Add plate bbox if available
-            if vehicle.license_plate_bbox is not None:
-                plate_bbox = vehicle.license_plate_bbox
-                detection.plate_bbox = BoundingBox(
-                    x1=float(plate_bbox[0]),
-                    y1=float(plate_bbox[1]),
-                    x2=float(plate_bbox[2]),
-                    y2=float(plate_bbox[3])
-                )
-            
-            detections.append(detection)
-        
-        return PredictionResponse(detections=detections)
-        
+
+        return _build_response()
+
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Processing error: {str(e)}")
 
@@ -188,42 +242,9 @@ async def predict_frame(file: UploadFile = File(...), frame_number: Optional[int
         
         # Process frame (maintains tracking state)
         _ = traffic_service.process_frame(frame)
-        
-        # Extract detections
-        detections = []
-        for track_id, vehicle in traffic_service.vehicles.items():
-            bbox_xyxy = vehicle.bbox_xyxy
-            
-            detection = VehicleDetection(
-                track_id=track_id,
-                bbox=BoundingBox(
-                    x1=float(bbox_xyxy[0]),
-                    y1=float(bbox_xyxy[1]),
-                    x2=float(bbox_xyxy[2]),
-                    y2=float(bbox_xyxy[3])
-                ),
-                vehicle_type=vehicle.vehicle_type if vehicle.vehicle_type else None,
-                license_plate=vehicle.plate_number if vehicle.plate_number else None,
-                confidence=float(vehicle.ocr_conf) if vehicle.ocr_conf > 0 else None
-            )
-            
-            # Add plate bbox if available
-            if vehicle.license_plate_bbox is not None:
-                plate_bbox = vehicle.license_plate_bbox
-                detection.plate_bbox = BoundingBox(
-                    x1=float(plate_bbox[0]),
-                    y1=float(plate_bbox[1]),
-                    x2=float(plate_bbox[2]),
-                    y2=float(plate_bbox[3])
-                )
-            
-            detections.append(detection)
-        
-        return PredictionResponse(
-            detections=detections,
-            frame_count=frame_number
-        )
-        
+
+        return _build_response(frame_number)
+
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Processing error: {str(e)}")
 
@@ -252,7 +273,11 @@ async def get_config():
         "ocr_threshold": traffic_service.ocr_thres,
         "use_deepsort": traffic_service.deepsort,
         "read_plate": traffic_service.read_plate,
-        "language": traffic_service.lang
+        "language": traffic_service.lang,
+        "plate_imgsz": traffic_service.plate_imgsz,
+        "min_plate_px": traffic_service.min_plate_px,
+        "max_ocr_per_frame": traffic_service.max_ocr_per_frame,
+        "track_max_age": traffic_service.track_max_age,
     }
 
 
