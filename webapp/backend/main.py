@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import tempfile
 import uuid
 import re
@@ -17,6 +18,7 @@ from dataclasses import dataclass
 from threading import Lock
 from utils.traffic_analysis import TrafficAnalysisService
 from utils.paddleocr_config import paddleocr_kwargs
+from utils.plate_postprocess import PaddlePlateRecognizer, read_plate
 from utils.utils import BGR_COLORS, check_legit_plate, crop_expanded_plate, draw_text
 import os
 from typing import List
@@ -59,13 +61,20 @@ opts = SimpleNamespace(
     vehicle_weight=str(REPO_ROOT / "weights" / "vehicle" / "vehicle_detector.pt"),
     plate_weight=str(REPO_ROOT / "weights" / "plate" / "license_plate_detector.pt"),
     dsort_weight=str(REPO_ROOT / "weights" / "tracking" / "deepsort" / "ckpt.t7"),
-    vconf=0.6,
-    pconf=0.25,
-    ocr_thres=0.8,
+    # Kept in step with main.py: 0.6 missed most vehicles on the sample images
+    # (18 found at 0.6 against 53 at 0.3), and a vehicle the detector misses
+    # used to mean its plate was never read at all.
+    vconf=float(os.environ.get("VEHICLE_CONF", "0.3")),
+    pconf=float(os.environ.get("PLATE_CONF", "0.25")),
+    ocr_thres=float(os.environ.get("OCR_THRESHOLD", "0.8")),
     device=DEFAULT_DEVICE,
     deepsort=False,  # set True to use DeepSORT, else SORT
     read_plate=True,
-    lang="en",  # follow main.py label mapping (car, bus, ...)
+    lang=os.environ.get("VEHICLE_LABEL_LANG", "en"),  # follow main.py label mapping
+    plate_imgsz=int(os.environ.get("PLATE_IMGSZ", "1280")),
+    min_plate_px=int(os.environ.get("MIN_PLATE_PX", "16")),
+    max_ocr_per_frame=int(os.environ.get("MAX_OCR_PER_FRAME", "8")),
+    track_max_age=int(os.environ.get("TRACK_MAX_AGE", "60")),
 )
 traffic_service = TrafficAnalysisService(opts)
 ALPR_PROCESS_LOCK = Lock()
@@ -110,20 +119,19 @@ class ParkingPlatePipeline:
             pass
         self.ocr = PaddleOCR(**ocr_kwargs)
 
+        self.recognizer = PaddlePlateRecognizer(self.ocr)
+
     def _read_text(self, plate_image: np.ndarray) -> tuple[str, float, bool]:
+        """Delegate to the shared post-processing module.
+
+        This used to be its own copy of the sanitise-and-guess logic and had
+        already drifted from the one in the main pipeline: the same plate could
+        come back differently depending on which entry point was called.
+        """
         if plate_image is None or plate_image.size == 0:
             return "", 0.0, False
-        results = self.ocr.predict(input=plate_image)
-        if not results:
-            return "", 0.0, False
-        rec_texts = results[0].get("rec_texts", [])
-        rec_scores = results[0].get("rec_scores", [])
-        text = " ".join(rec_texts) if rec_texts else ""
-        text = re.sub(r"[^A-Za-z0-9\-.]", "", text)
-        if text and len(text) > 2 and text[0].isalpha() and text[2] == "C":
-            text = text[:2] + "0" + text[3:]
-        conf = float(sum(rec_scores) / len(rec_scores)) if rec_scores else 0.0
-        return text, conf, bool(text and check_legit_plate(text))
+        reading = read_plate(plate_image, self.recognizer)
+        return reading.text, reading.ocr_conf, reading.is_valid
 
     def __call__(self, image: np.ndarray, det_conf: Optional[float] = None, ocr_conf: Optional[float] = None) -> List[ParkingDetection]:
         det_conf = float(det_conf if det_conf is not None else self.default_det_conf)
@@ -595,6 +603,111 @@ async def alpr(
         media_type="image/jpeg",
         headers={"X-Analysis-Mode": "traffic"},
     )
+
+
+@app.post("/api/batch_alpr")
+async def batch_alpr(files: List[UploadFile] = File(...)):
+    """Run the ALPR pipeline over several images and return structured results.
+
+    Exists so accuracy can be reviewed over a set of images at once: unlike
+    /api/alpr, which returns only an annotated JPEG, this reports what was
+    actually read - text, whether it parses as a Vietnamese plate, the plate
+    colour and the OCR confidence - alongside the annotated image. That is what
+    makes it possible to spot a pattern in the failures rather than eyeballing
+    one picture at a time.
+    """
+    if not files:
+        raise HTTPException(status_code=400, detail="No files uploaded")
+    if len(files) > 100:
+        raise HTTPException(status_code=400, detail="At most 100 images per request")
+
+    results = []
+    for upload in files:
+        data = await upload.read()
+        img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+        if img is None:
+            results.append({
+                "filename": upload.filename,
+                "error": "Không giải mã được ảnh",
+                "plates": [],
+            })
+            continue
+
+        with ALPR_PROCESS_LOCK:
+            traffic_service.read_plate = True
+            setattr(traffic_service.opts, "read_plate", True)
+            traffic_service.reset()
+            annotated = traffic_service.process_frame(img)
+
+            plates = []
+            for track_id, vehicle in traffic_service.active_vehicles().items():
+                if not vehicle.plate_number:
+                    continue
+                plates.append({
+                    "source": "vehicle",
+                    "track_id": track_id,
+                    "vehicle_type": vehicle.vehicle_type or None,
+                    "text": vehicle.plate_number,
+                    "canonical": vehicle.plate_canonical,
+                    "is_valid": vehicle.plate_valid,
+                    "color": vehicle.plate_color,
+                    "ocr_conf": round(float(vehicle.ocr_conf), 4),
+                })
+            for orphan in traffic_service.orphan_plates:
+                plates.append({
+                    "source": "orphan",
+                    "track_id": None,
+                    "vehicle_type": None,
+                    "text": orphan["text"],
+                    "canonical": orphan["canonical"],
+                    "is_valid": orphan["is_valid"],
+                    "color": orphan["color"],
+                    "ocr_conf": round(float(orphan["ocr_conf"]), 4),
+                })
+            vehicle_count = len(traffic_service.active_vehicles())
+
+        # Shrink the preview before encoding. These are inlined as base64 in a
+        # single JSON response, so full-size 2048px frames would push a
+        # hundred-image batch past 30 MB; 1280 is still plenty to check the
+        # boxes and labels by eye.
+        preview = annotated
+        longest = max(preview.shape[:2])
+        if longest > 1280:
+            scale = 1280.0 / longest
+            preview = cv2.resize(
+                preview,
+                (int(preview.shape[1] * scale), int(preview.shape[0] * scale)),
+                interpolation=cv2.INTER_AREA,
+            )
+        ok, buffer = cv2.imencode(".jpg", preview, [cv2.IMWRITE_JPEG_QUALITY, 82])
+        results.append({
+            "filename": upload.filename,
+            "width": int(img.shape[1]),
+            "height": int(img.shape[0]),
+            "vehicle_count": vehicle_count,
+            "plates": plates,
+            "valid_count": sum(1 for p in plates if p["is_valid"]),
+            "annotated_jpeg_base64": base64.b64encode(buffer.tobytes()).decode("ascii") if ok else None,
+        })
+
+    total_plates = sum(len(r["plates"]) for r in results)
+    total_valid = sum(r.get("valid_count", 0) for r in results)
+    by_color: Dict[str, int] = {}
+    for r in results:
+        for p in r["plates"]:
+            if p["is_valid"]:
+                by_color[p["color"]] = by_color.get(p["color"], 0) + 1
+
+    return {
+        "summary": {
+            "images": len(results),
+            "images_without_plate": sum(1 for r in results if not r.get("valid_count")),
+            "plates_read": total_plates,
+            "plates_valid": total_valid,
+            "valid_by_color": by_color,
+        },
+        "results": results,
+    }
 
 
 @app.api_route("/api/parking", methods=["GET", "POST"])

@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Đánh giá nhận dạng biển số theo lô</title>
+<style>
+  :root {
+    --bg: #0f1216; --panel: #171c22; --line: #262d36;
+    --text: #e6e9ed; --muted: #9aa4b1;
+    --ok: #3fb950; --bad: #f85149; --warn: #d29922; --accent: #58a6ff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px; background: var(--bg); color: var(--text);
+    font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .sub { color: var(--muted); margin-bottom: 20px; }
+  .panel {
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 10px; padding: 16px; margin-bottom: 16px;
+  }
+  #drop {
+    border: 2px dashed var(--line); border-radius: 10px; padding: 36px;
+    text-align: center; color: var(--muted); cursor: pointer; transition: .15s;
+  }
+  #drop.over { border-color: var(--accent); color: var(--text); background: #10171f; }
+  button {
+    background: var(--accent); color: #07101c; border: 0; border-radius: 6px;
+    padding: 8px 14px; font-weight: 600; cursor: pointer; margin-right: 8px;
+  }
+  button.ghost { background: transparent; color: var(--text); border: 1px solid var(--line); }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  .stats { display: flex; flex-wrap: wrap; gap: 12px; }
+  .stat { background: #10151b; border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; min-width: 120px; }
+  .stat b { display: block; font-size: 22px; }
+  .stat span { color: var(--muted); font-size: 12px; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+  code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 13px; }
+  .tag { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+  .valid { background: rgba(63,185,80,.15); color: var(--ok); }
+  .invalid { background: rgba(248,81,73,.15); color: var(--bad); }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; vertical-align: middle; border: 1px solid #0006; }
+  .c-white { background: #fff; } .c-yellow { background: #ffd60a; }
+  .c-blue { background: #2f81f7; } .c-red { background: #f85149; }
+  .c-unknown { background: #6e7681; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 14px; }
+  .card { background: #10151b; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  .card img { width: 100%; display: block; background: #000; cursor: zoom-in; }
+  .card .meta { padding: 9px 11px; }
+  .card .fn { font-size: 12px; color: var(--muted); word-break: break-all; margin-bottom: 5px; }
+  .none { color: var(--warn); }
+  .muted { color: var(--muted); }
+  dialog { border: 0; background: transparent; max-width: 96vw; max-height: 96vh; padding: 0; }
+  dialog::backdrop { background: #000c; }
+  dialog img { max-width: 96vw; max-height: 96vh; display: block; }
+  #bar { height: 4px; background: var(--line); border-radius: 2px; overflow: hidden; display: none; margin-top: 12px; }
+  #bar div { height: 100%; width: 0; background: var(--accent); transition: width .2s; }
+</style>
+</head>
+<body>
+
+<h1>Đánh giá nhận dạng biển số theo lô</h1>
+<div class="sub">Thả nhiều ảnh vào để chạy pipeline, xem kết quả đọc được và xuất dữ liệu ra JSON/CSV.</div>
+
+<div class="panel">
+  <div id="drop">
+    <div style="font-size:16px;margin-bottom:6px">Thả ảnh vào đây hoặc bấm để chọn</div>
+    <div>Hỗ trợ nhiều ảnh cùng lúc — tối đa 100 ảnh mỗi lần</div>
+  </div>
+  <input type="file" id="picker" multiple accept="image/*" hidden>
+  <div id="bar"><div></div></div>
+  <div style="margin-top:12px">
+    <button id="run" disabled>Chạy nhận dạng</button>
+    <button id="csv" class="ghost" disabled>Xuất CSV</button>
+    <button id="json" class="ghost" disabled>Xuất JSON</button>
+    <span id="picked" class="muted"></span>
+  </div>
+</div>
+
+<div class="panel" id="summary" hidden>
+  <div class="stats" id="stats"></div>
+</div>
+
+<div class="panel" id="tablePanel" hidden>
+  <table>
+    <thead>
+      <tr><th>Ảnh</th><th>Xe</th><th>Biển đọc được</th><th>Hợp lệ</th><th>Màu</th><th>Conf</th><th>Nguồn</th></tr>
+    </thead>
+    <tbody id="rows"></tbody>
+  </table>
+</div>
+
+<div class="grid" id="gallery"></div>
+
+<dialog id="lightbox"><img id="lightboxImg" alt=""></dialog>
+
+<script>
+const drop = document.getElementById('drop');
+const picker = document.getElementById('picker');
+const runBtn = document.getElementById('run');
+const csvBtn = document.getElementById('csv');
+const jsonBtn = document.getElementById('json');
+const picked = document.getElementById('picked');
+const bar = document.getElementById('bar');
+const barFill = bar.firstElementChild;
+const lightbox = document.getElementById('lightbox');
+const lightboxImg = document.getElementById('lightboxImg');
+
+let files = [];
+let payload = null;
+
+function setFiles(list) {
+  files = Array.from(list).filter(f => f.type.startsWith('image/'));
+  picked.textContent = files.length ? `đã chọn ${files.length} ảnh` : '';
+  runBtn.disabled = files.length === 0;
+}
+
+drop.addEventListener('click', () => picker.click());
+picker.addEventListener('change', e => setFiles(e.target.files));
+['dragenter', 'dragover'].forEach(ev =>
+  drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add('over'); }));
+['dragleave', 'drop'].forEach(ev =>
+  drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove('over'); }));
+drop.addEventListener('drop', e => setFiles(e.dataTransfer.files));
+
+runBtn.addEventListener('click', async () => {
+  if (!files.length) return;
+  runBtn.disabled = true;
+  bar.style.display = 'block';
+  barFill.style.width = '8%';
+
+  const fd = new FormData();
+  files.forEach(f => fd.append('files', f, f.name));
+
+  try {
+    // Images are processed one at a time on the server, so a large batch can
+    // take a while; there is no incremental progress to report, only that the
+    // request is in flight.
+    barFill.style.width = '55%';
+    const res = await fetch('/api/batch_alpr', { method: 'POST', body: fd });
+    if (!res.ok) throw new Error(await res.text());
+    payload = await res.json();
+    barFill.style.width = '100%';
+    render(payload);
+    csvBtn.disabled = jsonBtn.disabled = false;
+  } catch (err) {
+    alert('Lỗi khi chạy nhận dạng:\n' + err.message);
+  } finally {
+    runBtn.disabled = false;
+    setTimeout(() => { bar.style.display = 'none'; barFill.style.width = '0'; }, 400);
+  }
+});
+
+function stat(value, label) {
+  return `<div class="stat"><b>${value}</b><span>${label}</span></div>`;
+}
+
+function colorDot(c) {
+  return `<span class="dot c-${c || 'unknown'}"></span>${c || 'unknown'}`;
+}
+
+function render(data) {
+  const s = data.summary;
+  const colorBits = Object.entries(s.valid_by_color || {})
+    .map(([c, n]) => stat(n, `biển ${c}`)).join('');
+  document.getElementById('stats').innerHTML =
+    stat(s.images, 'ảnh') +
+    stat(s.plates_valid, 'biển hợp lệ') +
+    stat(s.plates_read, 'chuỗi đọc ra') +
+    stat(s.images_without_plate, 'ảnh không ra biển') +
+    colorBits;
+  document.getElementById('summary').hidden = false;
+
+  const rows = [];
+  for (const r of data.results) {
+    if (r.error) {
+      rows.push(`<tr><td>${r.filename}</td><td colspan="6" class="none">${r.error}</td></tr>`);
+      continue;
+    }
+    if (!r.plates.length) {
+      rows.push(`<tr><td>${r.filename}</td><td>${r.vehicle_count}</td>
+        <td colspan="5" class="none">không đọc được biển nào</td></tr>`);
+      continue;
+    }
+    r.plates.forEach((p, i) => {
+      rows.push(`<tr>
+        <td>${i === 0 ? r.filename : ''}</td>
+        <td>${i === 0 ? r.vehicle_count : ''}</td>
+        <td><code>${p.text || '-'}</code></td>
+        <td><span class="tag ${p.is_valid ? 'valid' : 'invalid'}">${p.is_valid ? 'hợp lệ' : 'không'}</span></td>
+        <td>${colorDot(p.color)}</td>
+        <td>${p.ocr_conf.toFixed(3)}</td>
+        <td class="muted">${p.source === 'orphan' ? 'biển lẻ' : (p.vehicle_type || 'xe')}</td>
+      </tr>`);
+    });
+  }
+  document.getElementById('rows').innerHTML = rows.join('');
+  document.getElementById('tablePanel').hidden = false;
+
+  document.getElementById('gallery').innerHTML = data.results.map(r => {
+    if (!r.annotated_jpeg_base64) return '';
+    const valid = r.plates.filter(p => p.is_valid);
+    const body = valid.length
+      ? valid.map(p => `<div>${colorDot(p.color)} <code>${p.text}</code></div>`).join('')
+      : '<div class="none">không đọc được biển nào</div>';
+    return `<div class="card">
+      <img src="data:image/jpeg;base64,${r.annotated_jpeg_base64}" alt="${r.filename}">
+      <div class="meta"><div class="fn">${r.filename}</div>${body}</div>
+    </div>`;
+  }).join('');
+}
+
+document.getElementById('gallery').addEventListener('click', e => {
+  if (e.target.tagName === 'IMG') {
+    lightboxImg.src = e.target.src;
+    lightbox.showModal();
+  }
+});
+lightbox.addEventListener('click', () => lightbox.close());
+
+function download(name, text, type) {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const a = document.createElement('a');
+  a.href = url; a.download = name; a.click();
+  URL.revokeObjectURL(url);
+}
+
+jsonBtn.addEventListener('click', () => {
+  // Strip the images: the point of the export is to be small enough to read,
+  // diff, and paste into a conversation.
+  const slim = {
+    summary: payload.summary,
+    results: payload.results.map(({ annotated_jpeg_base64, ...rest }) => rest),
+  };
+  download('ket_qua_bien_so.json', JSON.stringify(slim, null, 2), 'application/json');
+});
+
+csvBtn.addEventListener('click', () => {
+  const esc = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const lines = ['anh,so_xe,bien_so,canonical,hop_le,mau_bien,ocr_conf,nguon'];
+  for (const r of payload.results) {
+    if (!r.plates || !r.plates.length) {
+      lines.push([r.filename, r.vehicle_count ?? 0, '', '', '', '', '', 'khong_co_bien'].map(esc).join(','));
+      continue;
+    }
+    for (const p of r.plates) {
+      lines.push([r.filename, r.vehicle_count, p.text, p.canonical,
+                  p.is_valid ? 'co' : 'khong', p.color, p.ocr_conf,
+                  p.source === 'orphan' ? 'bien_le' : (p.vehicle_type || 'xe')].map(esc).join(','));
+    }
+  }
+  download('ket_qua_bien_so.csv', lines.join('\n'), 'text/csv');
+});
+</script>
+</body>
+</html>
