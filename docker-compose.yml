@@ -14,11 +14,19 @@ services:
       - PORT=7862
       - VEHICLE_WEIGHT=weights/vehicle/vehicle_detector.pt
       - PLATE_WEIGHT=weights/plate/license_plate_detector.pt
-      - VEHICLE_CONF=0.6 
+      - VEHICLE_CONF=0.3
       - PLATE_CONF=0.25
       - OCR_THRESHOLD=0.9
       - USE_DEEPSORT=false
-      - LANG=en
+      # Plates are detected across the whole frame at this size; 1280 was the
+      # best accuracy/latency point measured on data/assets.
+      - PLATE_IMGSZ=1280
+      - MIN_PLATE_PX=16
+      - MAX_OCR_PER_FRAME=8
+      - TRACK_MAX_AGE=60
+      # Not LANG: that is a standard shell variable (usually en_US.UTF-8) and
+      # would never match a label-table key.
+      - VEHICLE_LABEL_LANG=en
     command: python main.py
     restart: unless-stopped
     deploy:
@@ -31,6 +39,7 @@ services:
 
   # WebApp (Visualization Interface)
   webapp:
+    build: .
     image: license-plate-recognition-analysis-service:latest
     container_name: traffic-webapp
     ports:
