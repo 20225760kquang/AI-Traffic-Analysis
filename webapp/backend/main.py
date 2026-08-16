@@ -74,6 +74,12 @@ opts = SimpleNamespace(
     plate_imgsz=int(os.environ.get("PLATE_IMGSZ", "1280")),
     min_plate_px=int(os.environ.get("MIN_PLATE_PX", "16")),
     max_ocr_per_frame=int(os.environ.get("MAX_OCR_PER_FRAME", "8")),
+    # Bound the work one vehicle can cost; five reads is enough to vote on.
+    max_ocr_per_track=int(os.environ.get("MAX_OCR_PER_TRACK", "5")),
+    # Detection rate. 0 = every frame. A 25 fps camera cannot be processed
+    # frame by frame on this hardware; 8 fps fits in real time and still gives
+    # 8-32 reads per vehicle at gate speeds.
+    detect_fps=float(os.environ.get("DETECT_FPS", "8")),
     track_max_age=int(os.environ.get("TRACK_MAX_AGE", "60")),
 )
 traffic_service = TrafficAnalysisService(opts)
@@ -643,7 +649,7 @@ async def batch_alpr(files: List[UploadFile] = File(...)):
             traffic_service.read_plate = True
             setattr(traffic_service.opts, "read_plate", True)
             traffic_service.reset()
-            annotated = traffic_service.process_frame(img)
+            annotated = traffic_service.process_frame(img, force=True)
 
             plates = []
             for track_id, vehicle in traffic_service.active_vehicles().items():

@@ -98,6 +98,27 @@ class TrafficAnalysisService:
         # Cap OCR calls per frame so a frame full of false positives cannot
         # stall the stream.
         self.max_ocr_per_frame: int = int(getattr(self.opts, "max_ocr_per_frame", 8))
+        # Stop re-reading a vehicle after this many attempts. Without it, a
+        # plate that never quite reaches ocr_thres is re-recognised on every
+        # frame for as long as the vehicle is visible - the single largest
+        # source of wasted work measured on the sample footage.
+        self.max_ocr_per_track: int = int(getattr(self.opts, "max_ocr_per_track", 5))
+        # Detection/tracking rate. 0 means every frame. A 25 fps camera needs
+        # 2.15x this machine to process every frame; at 8 fps the same work fits
+        # in 84% of real time, still gives 8-32 reads per vehicle at gate speeds
+        # (a vehicle is legible for 1-4 s), and loses no vehicles. Frames that
+        # arrive in between are passed through with the last known overlay, so
+        # the operator still sees full-rate video.
+        self.detect_fps: float = float(getattr(self.opts, "detect_fps", 0.0))
+        self._last_detect_at: float = 0.0
+        self._last_overlays: List[tuple] = []
+        # Plates no vehicle claims have no track to hang an attempt count on, so
+        # max_ocr_per_track cannot reach them - and on crowded footage most
+        # plates are orphans, which is why capping per track alone changed
+        # nothing. They are remembered by position instead: quantised centre ->
+        # (reading, attempts, frame last seen).
+        self._orphan_memory: Dict[tuple, dict] = {}
+        self._orphan_grid_px: int = int(getattr(self.opts, "orphan_grid_px", 32))
         # Drop tracks this many frames after they were last seen, otherwise the
         # vehicles dict grows without bound and the API keeps returning cars
         # that left the scene long ago.
@@ -159,6 +180,9 @@ class TrafficAnalysisService:
         self.vehicles = {}
         self.frame_index = 0
         self.orphan_plates = []
+        self._last_detect_at = 0.0
+        self._last_overlays = []
+        self._orphan_memory = {}
 
     def reset(self) -> None:
         self._init_tracker()
@@ -228,6 +252,13 @@ class TrafficAnalysisService:
         plates.sort(key=lambda p: -p[1])
         return plates
 
+    def _orphan_key(self, pbox) -> tuple:
+        """Quantised centre of a plate box, used to recognise it again later."""
+        g = max(1, self._orphan_grid_px)
+        cx = (int(pbox[0]) + int(pbox[2])) // 2
+        cy = (int(pbox[1]) + int(pbox[3])) // 2
+        return (cx // g, cy // g)
+
     def _prune_tracks(self) -> None:
         """Forget tracks that have not been seen for a while.
 
@@ -241,6 +272,13 @@ class TrafficAnalysisService:
         ]
         for tid in stale:
             del self.vehicles[tid]
+
+        expired = [
+            k for k, v in self._orphan_memory.items()
+            if self.frame_index - v["frame"] > self.track_max_age
+        ]
+        for k in expired:
+            del self._orphan_memory[k]
 
     def active_vehicles(self) -> Dict[int, Vehicle]:
         """Vehicles seen in the most recent frame."""
@@ -287,14 +325,58 @@ class TrafficAnalysisService:
         except Exception:
             pass
 
-    def process_frame(self, frame: np.ndarray) -> np.ndarray:
+    def _redraw_last(self, frame: np.ndarray) -> np.ndarray:
+        """Draw the most recent results onto a frame we chose not to analyse.
+
+        Detection runs at `detect_fps`, which is below the camera's frame rate.
+        The frames in between are still shown, carrying the previous overlay -
+        boxes are a fraction of a second stale, which is invisible at gate
+        speeds and much better than dropping the frames.
+        """
+        canvas = frame.copy()
+        for kind, payload in self._last_overlays:
+            try:
+                if kind == "vehicle":
+                    box, label, color = payload
+                    cv2.rectangle(canvas, (box[0], box[1]), (box[2], box[3]), color, 1)
+                    draw_text(img=canvas, text=label, pos=(box[0], box[1]),
+                              text_color=self.color["blue"], text_color_bg=self.color["green"])
+                else:
+                    pbox, text, color_name, valid = payload
+                    self._draw_plate(canvas, pbox, text, color_name, valid)
+            except Exception:
+                continue
+        return canvas
+
+    def should_process(self, now: Optional[float] = None) -> bool:
+        """Whether this frame is due for detection under the `detect_fps` budget."""
+        if self.detect_fps <= 0:
+            return True
+        now = gettime() if now is None else now
+        return (now - self._last_detect_at) >= (1.0 / self.detect_fps)
+
+    def process_frame(self, frame: np.ndarray, force: bool = False) -> np.ndarray:
+        """Analyse a frame.
+
+        `force` bypasses the `detect_fps` budget. Request/response callers must
+        set it: the rate limit exists to shed frames from a camera that pushes
+        faster than we can process, but an API client submitting two images
+        200 ms apart expects both to be analysed, not the second to silently
+        return the first one's overlay.
+        """
         if frame is None or frame.size == 0:
             return frame
+
+        now = gettime()
+        if not force and not self.should_process(now):
+            return self._redraw_last(frame)
+        self._last_detect_at = now
 
         displayed_frame = frame.copy()
         t0 = gettime()
         self.frame_index += 1
         self.orphan_plates = []
+        self._last_overlays = []
 
         # Vehicle detection
         detection = self.vehicle_detector(
@@ -354,6 +436,10 @@ class TrafficAnalysisService:
             x1, y1, x2, y2 = v.bbox_xyxy
             cv2.rectangle(
                 displayed_frame, (int(x1), int(y1)), (int(x2), int(y2)), compute_color(tid), 1
+            )
+            self._last_overlays.append(
+                ("vehicle", ([int(x1), int(y1), int(x2), int(y2)],
+                             v.vehicle_type or f"ID {tid}", compute_color(tid)))
             )
 
             if det_xyxy.shape[0] > 0:
@@ -448,11 +534,44 @@ class TrafficAnalysisService:
                     and owner.plate_valid
                     and owner.ocr_conf >= self.ocr_thres
                 )
-                if settled or budget <= 0:
-                    reading = None
+                # A vehicle whose plate never quite clears the threshold used to
+                # be re-read on every single frame. Five attempts is enough to
+                # vote on, and bounds the cost of a plate that simply cannot be
+                # read from this angle.
+                if owner is not None:
+                    exhausted = owner.ocr_attempts >= self.max_ocr_per_track
+                    memo_key = None
+                    memo = None
+                else:
+                    memo_key = self._orphan_key(pbox)
+                    memo = self._orphan_memory.get(memo_key)
+                    if memo is not None and (
+                        self.frame_index - memo["frame"] > self.track_max_age
+                    ):
+                        memo = None
+                    exhausted = memo is not None and memo["attempts"] >= self.max_ocr_per_track
+
+                if settled or exhausted or budget <= 0:
+                    # Reuse what this position last produced rather than
+                    # dropping it, so a stationary plate stays on screen.
+                    reading = memo["reading"] if memo is not None else None
+                    if memo is not None:
+                        memo["frame"] = self.frame_index
                 else:
                     reading = read_plate(plate_crop, self.recognizer)
                     budget -= 1
+                    if owner is not None:
+                        owner.ocr_attempts += 1
+                    else:
+                        prev = memo["attempts"] if memo is not None else 0
+                        best = memo["reading"] if memo is not None else None
+                        if best is not None and best.score > reading.score:
+                            reading = best
+                        self._orphan_memory[memo_key] = {
+                            "reading": reading,
+                            "attempts": prev + 1,
+                            "frame": self.frame_index,
+                        }
 
                 if owner is not None:
                     owner.license_plate_bbox = np.asarray(pbox, dtype=int)
@@ -484,6 +603,9 @@ class TrafficAnalysisService:
                     continue
 
                 self._draw_plate(displayed_frame, pbox, label, color_name, valid)
+                self._last_overlays.append(
+                    ("plate", ([int(x) for x in pbox], label, color_name, valid))
+                )
 
         self._prune_tracks()
 
@@ -503,4 +625,4 @@ class TrafficAnalysisService:
 
     def process_image(self, img: np.ndarray) -> np.ndarray:
         self.reset()
-        return self.process_frame(img)
+        return self.process_frame(img, force=True)

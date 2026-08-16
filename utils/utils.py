@@ -65,6 +65,7 @@ class Vehicle:
     plate_color: str = "unknown"  # white | yellow | blue | red | unknown
     plate_score: float = 0.0  # Combined trust score behind the current read
     ocr_conf: float = 0.0  # Confidence of OCR result
+    ocr_attempts: int = 0  # Recognition attempts spent on this track
     license_plate_bbox: Optional[np.ndarray] = None  # Plate bbox in image coords
     vehicle_detection_score: float = 0.0
     license_plate_score: float = 0.0

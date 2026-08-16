@@ -52,6 +52,12 @@ opts = SimpleNamespace(
     plate_imgsz=int(os.environ.get("PLATE_IMGSZ", "1280")),
     min_plate_px=int(os.environ.get("MIN_PLATE_PX", "16")),
     max_ocr_per_frame=int(os.environ.get("MAX_OCR_PER_FRAME", "8")),
+    # Bound the work one vehicle can cost; five reads is enough to vote on.
+    max_ocr_per_track=int(os.environ.get("MAX_OCR_PER_TRACK", "5")),
+    # Detection rate. 0 = every frame. A 25 fps camera cannot be processed
+    # frame by frame on this hardware; 8 fps fits in real time and still gives
+    # 8-32 reads per vehicle at gate speeds.
+    detect_fps=float(os.environ.get("DETECT_FPS", "8")),
     track_max_age=int(os.environ.get("TRACK_MAX_AGE", "60")),
 )
 
@@ -210,7 +216,7 @@ async def predict_image(file: UploadFile = File(...)):
         traffic_service.reset()
 
         # Process frame (without drawing)
-        _ = traffic_service.process_frame(img)
+        _ = traffic_service.process_frame(img, force=True)
 
         return _build_response()
 
@@ -241,7 +247,7 @@ async def predict_frame(file: UploadFile = File(...), frame_number: Optional[int
             raise HTTPException(status_code=400, detail="Invalid frame")
         
         # Process frame (maintains tracking state)
-        _ = traffic_service.process_frame(frame)
+        _ = traffic_service.process_frame(frame, force=True)
 
         return _build_response(frame_number)
 
