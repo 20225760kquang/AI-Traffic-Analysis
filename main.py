@@ -58,6 +58,7 @@ opts = SimpleNamespace(
     # frame by frame on this hardware; 8 fps fits in real time and still gives
     # 8-32 reads per vehicle at gate speeds.
     detect_fps=float(os.environ.get("DETECT_FPS", "8")),
+    tracker_type=os.environ.get("TRACKER", "bytetrack"),  # sort|bytetrack|botsort|deepsort
     track_max_age=int(os.environ.get("TRACK_MAX_AGE", "60")),
 )
 
@@ -283,6 +284,8 @@ async def get_config():
         "plate_imgsz": traffic_service.plate_imgsz,
         "min_plate_px": traffic_service.min_plate_px,
         "max_ocr_per_frame": traffic_service.max_ocr_per_frame,
+        "max_ocr_per_track": traffic_service.max_ocr_per_track,
+        "detect_fps": traffic_service.detect_fps,
         "track_max_age": traffic_service.track_max_age,
     }
 

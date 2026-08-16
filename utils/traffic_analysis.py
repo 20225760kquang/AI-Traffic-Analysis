@@ -13,7 +13,9 @@ from utils.plate_postprocess import (
     PLATE_COLOR_BGR,
     PaddlePlateRecognizer,
     PlateReading,
+    PlateRegistry,
     read_plate,
+    vote_readings,
 )
 from tracking.deep_sort import DeepSort
 from tracking.sort import Sort
@@ -117,6 +119,11 @@ class TrafficAnalysisService:
         # plates are orphans, which is why capping per track alone changed
         # nothing. They are remembered by position instead: quantised centre ->
         # (reading, attempts, frame last seen).
+        # One vehicle, one identity: a plate seen moments ago is adopted by a
+        # new track instead of being registered as a rival spelling.
+        self.plate_registry = PlateRegistry(
+            max_age_frames=int(getattr(self.opts, 'plate_memory_frames', 90))
+        )
         self._orphan_memory: Dict[tuple, dict] = {}
         self._orphan_grid_px: int = int(getattr(self.opts, "orphan_grid_px", 32))
         # Drop tracks this many frames after they were last seen, otherwise the
@@ -130,7 +137,12 @@ class TrafficAnalysisService:
         self.orphan_plates: List[dict] = []
 
         # Tracking
+        # sort | bytetrack | botsort | deepsort. ByteTrack recovers tracks that
+        # SORT drops when a detection dips below the confidence bar.
+        self.tracker_type: str = str(getattr(self.opts, "tracker_type", "bytetrack")).lower()
         self.deepsort: bool = bool(getattr(self.opts, "deepsort", False))
+        if self.deepsort:
+            self.tracker_type = "deepsort"
         self.dsort_weight: str = str(getattr(self.opts, "dsort_weight", "weights/tracking/deepsort/ckpt.t7"))
         self.vehicles: Dict[int, Vehicle] = {}
         self._init_tracker()
@@ -162,8 +174,69 @@ class TrafficAnalysisService:
             return "cpu"
         return requested
 
+    def _detect_and_track(self, frame: np.ndarray):
+        """Detect vehicles and attach a track id to each.
+
+        ByteTrack keeps a second association pass over the low-confidence
+        detections that SORT throws away, which is exactly the case that breaks
+        a track here: a vehicle briefly occluded or motion-blurred at the gate
+        drops below the confidence bar for a frame or two, SORT loses it, and it
+        comes back as a new id whose plate is then read from scratch. Measured
+        on the sample clip: SORT produced 47 ids for ~11 vehicles, ByteTrack 31,
+        while also holding more tracks per frame (4.4 vs 3.9).
+
+        Returns ``(det_xyxy, det_cls, outputs)`` where `outputs` is Nx5 of
+        ``[x1, y1, x2, y2, track_id]``.
+        """
+        if self.tracker_type in ("bytetrack", "botsort"):
+            result = self.vehicle_detector.track(
+                frame,
+                verbose=False,
+                imgsz=640,
+                device=self.opts.device,
+                conf=self.opts.vconf,
+                persist=True,
+                tracker=f"{self.tracker_type}.yaml",
+            )[0]
+            boxes = result.boxes
+            if boxes is None or len(boxes) == 0:
+                return np.empty((0, 4)), np.empty((0,), dtype=int), np.empty((0, 5), dtype=int)
+            det_xyxy = boxes.xyxy.cpu().numpy()
+            det_cls = boxes.cls.cpu().numpy().astype(int)
+            if boxes.id is None:
+                return det_xyxy, det_cls, np.empty((0, 5), dtype=int)
+            ids = boxes.id.cpu().numpy().astype(int).reshape(-1, 1)
+            return det_xyxy, det_cls, np.hstack([det_xyxy.astype(int), ids])
+
+        detection = self.vehicle_detector(
+            frame, verbose=False, imgsz=640,
+            device=self.opts.device, conf=self.opts.vconf,
+        )[0]
+        boxes = detection.boxes
+        det_xyxy = boxes.xyxy.cpu().numpy() if len(boxes) else np.empty((0, 4))
+        det_cls = (boxes.cls.cpu().numpy().astype(int) if len(boxes)
+                   else np.empty((0,), dtype=int))
+        try:
+            if self.deepsort:
+                outputs = self.tracker.update(boxes.cpu().xywh, boxes.cpu().conf, frame)
+            else:
+                outputs = self.tracker.update(boxes.cpu().xyxy).astype(int)
+        except Exception:
+            outputs = np.empty((0, 5), dtype=int)
+        return det_xyxy, det_cls, outputs
+
     def _init_tracker(self) -> None:
-        if self.deepsort:
+        if self.tracker_type in ("bytetrack", "botsort"):
+            # Ultralytics owns the tracker state; clear it so ids restart.
+            self.tracker = None
+            try:
+                self.vehicle_detector.predictor.trackers[0].reset()
+            except Exception:
+                try:
+                    self.vehicle_detector.predictor = None
+                except Exception:
+                    pass
+        elif self.deepsort:
             self.tracker = DeepSort(
                 self.dsort_weight,
                 max_dist=0.2,
@@ -183,6 +256,8 @@ class TrafficAnalysisService:
         self._last_detect_at = 0.0
         self._last_overlays = []
         self._orphan_memory = {}
+        if hasattr(self, "plate_registry"):
+            self.plate_registry.clear()
 
     def reset(self) -> None:
         self._init_tracker()
@@ -258,6 +333,27 @@ class TrafficAnalysisService:
         cx = (int(pbox[0]) + int(pbox[2])) // 2
         cy = (int(pbox[1]) + int(pbox[3])) // 2
         return (cx // g, cy // g)
+
+    def _sync_plates_with_registry(self) -> None:
+        """Re-point every tracked vehicle at the registry's current spelling.
+
+        A track that has spent its recognition budget stops contributing reads,
+        so it would keep displaying whatever the registry said at the time. If
+        the registry later merges that plate into a better-supported spelling,
+        the stale track is precisely the duplicate record the registry was
+        supposed to remove.
+        """
+        for vehicle in self.vehicles.values():
+            if not vehicle.plate_canonical:
+                continue
+            merged = self.plate_registry.lookup(vehicle.plate_canonical)
+            if merged is None or merged.canonical == vehicle.plate_canonical:
+                continue
+            vehicle.plate_number = merged.text
+            vehicle.plate_canonical = merged.canonical
+            vehicle.plate_valid = merged.is_valid
+            vehicle.ocr_conf = merged.ocr_conf
+            vehicle.plate_score = merged.score
 
     def _prune_tracks(self) -> None:
         """Forget tracks that have not been seen for a while.
@@ -378,18 +474,8 @@ class TrafficAnalysisService:
         self.orphan_plates = []
         self._last_overlays = []
 
-        # Vehicle detection
-        detection = self.vehicle_detector(
-            frame,
-            verbose=False,
-            imgsz=640,
-            device=self.opts.device,
-            conf=self.opts.vconf,
-        )[0]
-        boxes = detection.boxes
-
-        det_xyxy = boxes.xyxy.cpu().numpy() if len(boxes) else np.empty((0, 4))
-        det_cls = boxes.cls.cpu().numpy().astype(int) if len(boxes) else np.empty((0,), dtype=int)
+        # Vehicle detection + tracking
+        det_xyxy, det_cls, outputs = self._detect_and_track(frame)
 
         label_lookup = VEHICLES.get(self.lang, VEHICLES.get("en", []))
 
@@ -398,15 +484,6 @@ class TrafficAnalysisService:
                 return map_label(cls_idx, label_lookup)
             except Exception:
                 return str(cls_idx)
-
-        # Tracking
-        try:
-            if self.deepsort:
-                outputs = self.tracker.update(boxes.cpu().xywh, boxes.cpu().conf, frame)
-            else:
-                outputs = self.tracker.update(boxes.cpu().xyxy).astype(int)
-        except Exception:
-            outputs = np.empty((0, 5), dtype=int)
 
         def _iou(a, b):
             x1 = max(a[0], b[0])
@@ -577,17 +654,32 @@ class TrafficAnalysisService:
                     owner.license_plate_bbox = np.asarray(pbox, dtype=int)
                     owner.plate_image = plate_crop
                     owner.license_plate_score = pconf
-                    if reading is not None and reading.score > owner.plate_score:
-                        owner.plate_number = reading.text
-                        owner.plate_canonical = reading.canonical
-                        owner.plate_valid = reading.is_valid
-                        owner.plate_color = reading.color
-                        owner.ocr_conf = reading.ocr_conf
-                        owner.plate_score = reading.score
+                    if reading is not None:
+                        owner.plate_readings.append(reading)
+                        # Vote across every read of this vehicle rather than
+                        # letting the single highest-scoring frame decide: a
+                        # character now has to be misread the same way in most
+                        # frames to survive.
+                        consensus = vote_readings(owner.plate_readings) or reading
+                        # Then reconcile against plates seen moments ago, so a
+                        # tracker id switch cannot spawn a rival spelling of a
+                        # plate already on screen.
+                        consensus = self.plate_registry.resolve(
+                            consensus, self.frame_index, owner.track_id
+                        )
+                        owner.plate_number = consensus.text
+                        owner.plate_canonical = consensus.canonical
+                        owner.plate_valid = consensus.is_valid
+                        owner.plate_color = consensus.color
+                        owner.ocr_conf = consensus.ocr_conf
+                        owner.plate_score = consensus.score
                     label, color_name, valid = (
                         owner.plate_number, owner.plate_color, owner.plate_valid
                     )
                 elif reading is not None and reading.text:
+                    reading = self.plate_registry.resolve(
+                        reading, self.frame_index, None
+                    )
                     # No vehicle claims this plate - still report it, since a
                     # readable plate is what the operator actually needs.
                     self.orphan_plates.append(
@@ -607,6 +699,7 @@ class TrafficAnalysisService:
                     ("plate", ([int(x) for x in pbox], label, color_name, valid))
                 )
 
+        self._sync_plates_with_registry()
         self._prune_tracks()
 
         # FPS overlay

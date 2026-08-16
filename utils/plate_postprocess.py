@@ -394,6 +394,7 @@ class PlateReading:
     color: str = "unknown"
     color_conf: float = 0.0
     corrections: int = 0      # characters the position-aware fixer had to change
+    votes: int = 1            # reads that agreed on this consensus
 
     @property
     def score(self) -> float:
@@ -410,6 +411,153 @@ class PlateReading:
         """
         penalty = 0.9 ** self.corrections
         return self.ocr_conf * (1.0 + 0.5 * float(self.is_valid)) * penalty
+
+
+def vote_readings(readings: List[PlateReading]) -> Optional[PlateReading]:
+    """Combine several reads of the same plate into one, voting per character.
+
+    Keeping the single highest-scoring read lets one confident-but-wrong frame
+    decide the plate. Voting position by position instead means a character has
+    to be misread the *same way* in most frames to survive, which is far less
+    likely than being misread once.
+
+    Reads that parse as a plate outrank those that do not, and each character is
+    weighted by the confidence of the read it came from.
+    """
+    readings = [r for r in readings if r.canonical]
+    if not readings:
+        return None
+
+    pool = [r for r in readings if r.is_valid] or readings
+
+    # Only reads of the same length can vote on the same positions; take the
+    # length the pool agrees on most, weighted by score.
+    by_length: dict = {}
+    for r in pool:
+        by_length[len(r.canonical)] = by_length.get(len(r.canonical), 0.0) + r.score
+    best_len = max(by_length, key=by_length.get)
+    same = [r for r in pool if len(r.canonical) == best_len]
+
+    voted_chars = []
+    for i in range(best_len):
+        weights: dict = {}
+        for r in same:
+            weights[r.canonical[i]] = weights.get(r.canonical[i], 0.0) + max(r.score, 1e-6)
+        voted_chars.append(max(weights, key=weights.get))
+    voted = "".join(voted_chars)
+
+    # Rebuild a reading around the consensus, carrying the best contributing
+    # read's colour and confidence.
+    anchor = max(same, key=lambda r: r.score)
+    raw_hint = anchor.raw_text
+    parsed = parse_plate(voted, raw_hint=raw_hint)
+    return PlateReading(
+        text=format_plate(voted, raw_hint=raw_hint) if parsed else voted,
+        canonical=voted,
+        raw_text=anchor.raw_text,
+        ocr_conf=sum(r.ocr_conf for r in same) / len(same),
+        is_valid=parsed is not None,
+        plate_format=parsed[0] if parsed else "",
+        color=anchor.color,
+        color_conf=anchor.color_conf,
+        corrections=anchor.corrections,
+        votes=len(same),
+    )
+
+
+def edit_distance_at_most_one(a: str, b: str) -> bool:
+    """Whether `a` and `b` differ by at most one substitution or one indel."""
+    if a == b:
+        return True
+    if abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) == len(b):
+        return sum(x != y for x, y in zip(a, b)) == 1
+    short, long = (a, b) if len(a) < len(b) else (b, a)
+    return any(long[:i] + long[i + 1:] == short for i in range(len(long)))
+
+
+class PlateRegistry:
+    """Remembers plates seen recently so one vehicle keeps one identity.
+
+    A tracker that loses a vehicle for a few frames gives it a fresh id, and the
+    new track reads the plate again from nothing - which is how the same
+    motorbike came back as ``29M1-958.47``, ``29N1-958.47`` and ``29H1-958.47``
+    in one clip. When a new track lands within one character of a plate seen
+    moments ago, it adopts that plate instead of registering a rival spelling.
+
+    One character is the deliberate limit: it covers the substitutions OCR
+    actually makes (M/N, 2/Z, B/8) without merging genuinely different plates,
+    which differ in far more than one position.
+    """
+
+    def __init__(self, max_age_frames: int = 90):
+        self.max_age_frames = max_age_frames
+        self._entries: dict = {}   # canonical -> {"reading", "frame", "tracks"}
+
+    def resolve(self, reading: PlateReading, frame_index: int, track_id: Optional[int]):
+        """Register `reading`, merging it into a recent near-identical plate."""
+        if not reading.canonical:
+            return reading
+
+        self.expire(frame_index)
+
+        entry = self._entries.get(reading.canonical)
+        if entry is None:
+            for canon, candidate in self._entries.items():
+                if edit_distance_at_most_one(reading.canonical, canon):
+                    entry = candidate
+                    break
+
+        if entry is None:
+            self._entries[reading.canonical] = {
+                "reading": reading,
+                "frame": frame_index,
+                "tracks": {track_id} if track_id is not None else set(),
+            }
+            return reading
+
+        entry["frame"] = frame_index
+        if track_id is not None:
+            entry["tracks"].add(track_id)
+        # Keep whichever spelling the evidence favours.
+        if reading.score > entry["reading"].score:
+            old = entry["reading"].canonical
+            entry["reading"] = reading
+            if old != reading.canonical and old in self._entries:
+                del self._entries[old]
+            self._entries[reading.canonical] = entry
+        return entry["reading"]
+
+    def lookup(self, canonical_text: str) -> Optional[PlateReading]:
+        """The registry's current spelling for `canonical_text`, if it knows one.
+
+        Read-only counterpart to :meth:`resolve`. A track that has spent its
+        recognition budget stops calling `resolve`, so if the registry later
+        settles on a better spelling that track would otherwise keep showing
+        the old one - which is exactly the duplicate the registry exists to
+        prevent.
+        """
+        if not canonical_text:
+            return None
+        entry = self._entries.get(canonical_text)
+        if entry is None:
+            for canon, candidate in self._entries.items():
+                if edit_distance_at_most_one(canonical_text, canon):
+                    entry = candidate
+                    break
+        return entry["reading"] if entry is not None else None
+
+    def expire(self, frame_index: int) -> None:
+        stale = [
+            k for k, v in self._entries.items()
+            if frame_index - v["frame"] > self.max_age_frames
+        ]
+        for k in stale:
+            del self._entries[k]
+
+    def clear(self) -> None:
+        self._entries.clear()
 
 
 class PlateRecognizer(Protocol):

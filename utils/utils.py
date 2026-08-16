@@ -8,7 +8,7 @@ import cv2
 import time
 import torch
 import numpy as np
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 from datetime import datetime
 
@@ -66,6 +66,9 @@ class Vehicle:
     plate_score: float = 0.0  # Combined trust score behind the current read
     ocr_conf: float = 0.0  # Confidence of OCR result
     ocr_attempts: int = 0  # Recognition attempts spent on this track
+    # Every read of this vehicle's plate, kept so the final answer can be
+    # voted on per character rather than decided by one lucky frame.
+    plate_readings: list = field(default_factory=list)
     license_plate_bbox: Optional[np.ndarray] = None  # Plate bbox in image coords
     vehicle_detection_score: float = 0.0
     license_plate_score: float = 0.0

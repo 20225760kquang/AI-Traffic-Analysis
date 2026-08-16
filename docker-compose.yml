@@ -32,6 +32,9 @@ services:
       - MIN_PLATE_PX=16
       - MAX_OCR_PER_FRAME=8
       - TRACK_MAX_AGE=60
+      - DETECT_FPS=8
+      - MAX_OCR_PER_TRACK=5
+      - TRACKER=bytetrack
       # Not LANG: that is a standard shell variable (usually en_US.UTF-8) and
       # would never match a label-table key.
       - VEHICLE_LABEL_LANG=en
@@ -70,6 +73,9 @@ services:
       - MIN_PLATE_PX=16
       - MAX_OCR_PER_FRAME=8
       - TRACK_MAX_AGE=60
+      - DETECT_FPS=8
+      - MAX_OCR_PER_TRACK=5
+      - TRACKER=bytetrack
       - VEHICLE_LABEL_LANG=en
     command: uvicorn webapp.backend.main:app --host 0.0.0.0 --port 7863
     restart: unless-stopped
