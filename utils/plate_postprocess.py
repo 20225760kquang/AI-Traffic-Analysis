@@ -238,6 +238,18 @@ def parse_plate(text: str, raw_hint: Optional[str] = None) -> Optional[Tuple[str
             province = int(canon[:2])
             if not 11 <= province <= 99:
                 continue
+            # A seri never has 0 as its second character: series run A, A1..A9,
+            # B, B1..B9 and so on. Every sample in data/assets bears this out
+            # (A1, B7, F2, H2, K1, M1, N9, V3, Y7 - never a 0).
+            #
+            # This is what disambiguates an 8-character read like 80A02267,
+            # which fits both "seri 80A0 + 2267" and "seri 80A + 02267". The
+            # first is impossible, so the plate is 80A-022.67. Separators would
+            # normally settle it, but OCR had rendered the dash as a middle dot
+            # and dropped the group dot entirely.
+            seri = m.group(2)
+            if len(seri) == 2 and seri[1] == "0":
+                continue
         return fmt.name, canon
     return None
 
@@ -324,33 +336,45 @@ def classify_plate_color(plate_bgr: np.ndarray) -> Tuple[str, float]:
     H, S, V = hsv[..., 0].astype(np.int16), hsv[..., 1].astype(np.int16), hsv[..., 2].astype(np.int16)
     total = H.size
 
-    # Red wraps around the hue circle - both ends must be counted, which the
-    # unused COLOR_HSV table in utils.py got wrong.
+    # White is the default, and the coloured families have to argue their way
+    # out of it. That ordering matters twice: white is much the most common
+    # plate, and each mistake in the other direction asserts something false
+    # about the vehicle - commercial for yellow, state for blue, military for red.
     #
-    # Yellow needs a much higher saturation bar than the other colours. A white
-    # plate that is old, dusty or stained reads as a washed-out yellow: measured
-    # on data/assets, a filthy white plate had median background S=84 against
-    # S=12-14 for clean ones, which was enough to trip a threshold of 90. A
-    # genuine commercial yellow plate is vivid, so the bar sits well above the
-    # dirty-white range. Calling a private vehicle commercial is a real error,
-    # not a cosmetic one, so the tie is deliberately broken towards white.
-    masks = {
-        "red": (((H <= 10) | (H >= 170)) & (S >= 90) & (V >= 60)),
-        "blue": ((H >= 95) & (H <= 135) & (S >= 90) & (V >= 50)),
-        "yellow": ((H >= 15) & (H <= 40) & (S >= 130) & (V >= 110)),
-        # Tolerate a tint: a dirty plate is still a white plate.
-        "white": ((S <= 110) & (V >= 120)),
+    # Thresholds come from measuring data/assets, not from taste:
+    #
+    #   family          hue       saturation
+    #   clean white     83-105     4-25
+    #   stained white   24         84
+    #   blue            108-113    37-47
+    #   yellow          21-24      168-216
+    #
+    # Two consequences pull in opposite directions. Yellow needs a high bar,
+    # because a stained white plate reads as washed-out yellow and 84 sits far
+    # below a real 168. Blue needs a low one: on a small plate the blue ground
+    # blends with the white characters and measured saturation collapses into the
+    # 40s, so a bar set for a vivid colour misses blue plates completely.
+    #
+    # Red wraps around the hue circle and both ends must be counted, which the
+    # unused COLOR_HSV table in utils.py got wrong.
+    chromatic = {
+        "red": (((H <= 12) | (H >= 168)) & (S >= 60) & (V >= 40)),
+        "blue": ((H >= 95) & (H <= 138) & (S >= 38) & (V >= 40)),
+        "yellow": ((H >= 15) & (H <= 42) & (S >= 120) & (V >= 90)),
     }
-    shares = {name: float(m.sum()) / total for name, m in masks.items()}
+    shares = {name: float(m.sum()) / total for name, m in chromatic.items()}
 
     best = max(shares, key=shares.get)
-    if shares[best] < 0.18:
-        return "unknown", shares[best]
-    # Yellow must beat white clearly, not merely edge it out - the two overlap
-    # exactly in the stained-plate case.
-    if best == "yellow" and shares["white"] > shares["yellow"] * 0.6:
-        return "white", shares["white"]
-    return best, shares[best]
+    if shares[best] >= 0.25:
+        return best, shares[best]
+
+    # Nothing chromatic carried the plate, so treat it as white provided it is
+    # bright enough to be a light-background plate at all. A dusty or stained
+    # plate lands here, which is the right answer for it.
+    white_share = float((((S <= 110) & (V >= 110)).sum())) / total
+    if white_share >= 0.25:
+        return "white", white_share
+    return "unknown", max(white_share, shares[best])
 
 
 # --------------------------------------------------------------------------
